@@ -28,7 +28,7 @@ export function LeadCard({ lead, selected, onSelect, onQuickLogCall }: LeadCardP
       }}
       className={`group rounded-xl border bg-white p-3.5 sm:p-4 transition-all cursor-pointer ${
         selected
-          ? "border-slate-900 ring-1 ring-slate-900 shadow-xs"
+          ? "border-slate-200 lg:border-slate-900 lg:ring-1 lg:ring-slate-900 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:shadow-xs"
           : "border-slate-200 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
       }`}
     >

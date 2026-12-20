@@ -12,6 +12,7 @@ import {
   deleteLead,
   fetchLeads,
   getPendingCount,
+  loadCachedLeads,
   logLeadCall,
   syncPendingMutations,
   updateLead,
@@ -35,8 +36,8 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export default function App() {
-  const [leads, setLeads] = useState<Lead[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [leads, setLeads] = useState<Lead[]>(() => loadCachedLeads());
+  const [loading, setLoading] = useState(() => loadCachedLeads().length === 0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isOfflineCache, setIsOfflineCache] = useState(false);
   const [pendingSyncCount, setPendingSyncCount] = useState(getPendingCount());
@@ -283,7 +284,8 @@ export default function App() {
   }
 
   async function handleQuickReschedule(lead: Lead, nextIso: string) {
-    const nextStatus = lead.status === "New" ? "Follow-Up" : lead.status;
+    const nextStatus =
+      lead.status === "New" || lead.status === "Not Interested" ? "Follow-Up" : lead.status;
     const { lead: updated, queuedOffline } = await updateLead(lead.id, {
       next_follow_up_at: nextIso,
       status: nextStatus,
@@ -670,9 +672,10 @@ export default function App() {
         onClose={() => setDrawerOpen(false)}
         onSave={handleSaveLead}
         onSelectExistingLead={(existingId) => {
+          const match = leads.find((l) => l.id === existingId);
           setSelectedLeadId(existingId);
           setMobileDetailOpen(true);
-          setActiveTab("all");
+          setActiveTab(match?.status === "Not Interested" ? "archive" : "all");
         }}
       />
 

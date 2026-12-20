@@ -139,7 +139,7 @@ export function TopBar({
               type="search"
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search business, contact, phone, or note..."
+              placeholder="Search business, phone, or note..."
               aria-label="Search leads"
               className="h-11 w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 transition focus:border-slate-400 focus:bg-white focus:outline-none"
             />
