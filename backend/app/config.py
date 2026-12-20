@@ -1,0 +1,48 @@
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from dotenv import load_dotenv
+
+# Load backend/.env if present (safe no-op in production where Render injects env vars)
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(_BACKEND_DIR / ".env")
+
+
+def _parse_bool(value: str | None, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_origins(raw: str | None) -> List[str]:
+    if not raw:
+        return [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+    origins: List[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned:
+            origins.append(cleaned)
+    return origins
+
+
+class Settings:
+    """Application settings loaded from environment variables."""
+
+    def __init__(self) -> None:
+        self.app_name: str = "ASCII LeadDesk API"
+        self.app_env: str = os.getenv("APP_ENV", "development").strip().lower()
+        self.database_url: str = os.getenv("DATABASE_URL", "").strip()
+        self.db_ssl_ca: str = os.getenv("DB_SSL_CA", "").strip()
+        self.db_ssl_disabled: bool = _parse_bool(os.getenv("DB_SSL_DISABLED"), default=False)
+        self.allowed_origins: List[str] = _parse_origins(os.getenv("ALLOWED_ORIGINS"))
+        self.auto_create_tables: bool = _parse_bool(os.getenv("AUTO_CREATE_TABLES"), default=True)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

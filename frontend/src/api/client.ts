@@ -1,0 +1,486 @@
+import {
+  CallLogPayload,
+  Lead,
+  LeadPayload,
+  LeadSummaryRef,
+  PhoneCheckResult,
+} from "../types";
+
+const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || "http://localhost:8000";
+export const API_BASE_URL = RAW_BASE.replace(/\/+$/, "");
+
+const CACHE_KEY = "ascii_leaddesk_leads_cache_v1";
+const PENDING_QUEUE_KEY = "ascii_leaddesk_pending_queue_v1";
+const DRAFT_KEY = "ascii_leaddesk_lead_draft_v1";
+
+export class DuplicatePhoneError extends Error {
+  existingLeads: LeadSummaryRef[];
+  constructor(message: string, existingLeads: LeadSummaryRef[]) {
+    super(message);
+    this.name = "DuplicatePhoneError";
+    this.existingLeads = existingLeads;
+  }
+}
+
+export class OfflineQueuedError extends Error {
+  constructor(message = "Saved offline. Will sync automatically when reconnected.") {
+    super(message);
+    this.name = "OfflineQueuedError";
+  }
+}
+
+type PendingMutation =
+  | {
+      id: string;
+      type: "create";
+      tempLeadId: number;
+      payload: LeadPayload;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: "update";
+      leadId: number;
+      payload: Partial<LeadPayload>;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: "call";
+      leadId: number;
+      payload: CallLogPayload;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: "delete";
+      leadId: number;
+      createdAt: string;
+    };
+
+export function loadCachedLeads(): Lead[] {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as Lead[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedLeads(leads: Lead[]): void {
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify(leads));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadPendingQueue(): PendingMutation[] {
+  try {
+    const raw = localStorage.getItem(PENDING_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PendingMutation[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingQueue(queue: PendingMutation[]): void {
+  try {
+    localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getPendingCount(): number {
+  return loadPendingQueue().length;
+}
+
+export function loadLeadDraft(): Partial<LeadPayload> | null {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as Partial<LeadPayload>;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLeadDraft(draft: Partial<LeadPayload> | null): void {
+  try {
+    if (!draft) {
+      localStorage.removeItem(DRAFT_KEY);
+    } else {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    if (response.status === 409 && data && data.code === "DUPLICATE_PHONE") {
+      throw new DuplicatePhoneError(
+        String(data.detail || "A lead with this phone number already exists."),
+        (data.existing_leads as LeadSummaryRef[]) || []
+      );
+    }
+    const detail = data && data.detail ? String(data.detail) : `Request failed (${response.status})`;
+    throw new Error(detail);
+  }
+
+  return data as T;
+}
+
+function isNetworkFailure(err: unknown): boolean {
+  if (err instanceof DuplicatePhoneError) return false;
+  if (!navigator.onLine) return true;
+  return err instanceof TypeError;
+}
+
+export async function fetchLeads(): Promise<{ leads: Lead[]; fromCache: boolean }> {
+  try {
+    const leads = await requestJson<Lead[]>("/api/leads");
+    saveCachedLeads(leads);
+    return { leads, fromCache: false };
+  } catch (err) {
+    if (isNetworkFailure(err)) {
+      return { leads: loadCachedLeads(), fromCache: true };
+    }
+    throw err;
+  }
+}
+
+export async function checkPhoneDuplicate(
+  phone: string,
+  excludeId?: number
+): Promise<PhoneCheckResult> {
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length < 7) {
+    return { exists: false, matches: [] };
+  }
+  const params = new URLSearchParams({ phone });
+  if (excludeId) params.set("exclude_id", String(excludeId));
+
+  try {
+    return await requestJson<PhoneCheckResult>(`/api/leads/check-phone?${params.toString()}`);
+  } catch {
+    // Fallback to checking local cache if offline
+    const tail = digits.length >= 10 ? digits.slice(-10) : digits;
+    const cached = loadCachedLeads();
+    const matches = cached
+      .filter((l) => {
+        if (excludeId && l.id === excludeId) return false;
+        const lDigits = l.phone.replace(/\D/g, "");
+        const lTail = lDigits.length >= 10 ? lDigits.slice(-10) : lDigits;
+        return lTail === tail;
+      })
+      .map((l) => ({
+        id: l.id,
+        business_name: l.business_name,
+        phone: l.phone,
+        status: l.status,
+      }));
+    return { exists: matches.length > 0, matches };
+  }
+}
+
+export async function createLead(
+  payload: LeadPayload
+): Promise<{ lead: Lead; queuedOffline: boolean }> {
+  try {
+    const lead = await requestJson<Lead>("/api/leads", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const cached = loadCachedLeads();
+    saveCachedLeads([lead, ...cached.filter((l) => l.id !== lead.id)]);
+    return { lead, queuedOffline: false };
+  } catch (err) {
+    if (!isNetworkFailure(err)) {
+      throw err;
+    }
+    const now = new Date().toISOString();
+    const tempId = -Date.now();
+    const offlineLead: Lead = {
+      id: tempId,
+      business_name: payload.business_name,
+      contact_person: payload.contact_person || null,
+      phone: payload.phone,
+      whatsapp_number: payload.whatsapp_same_as_phone
+        ? payload.phone
+        : payload.whatsapp_number || null,
+      whatsapp_same_as_phone: payload.whatsapp_same_as_phone,
+      status: payload.status,
+      summary: payload.summary || null,
+      next_follow_up_at: payload.next_follow_up_at || null,
+      created_at: now,
+      updated_at: now,
+      call_logs: [],
+      _pendingSync: true,
+    };
+    const queue = loadPendingQueue();
+    queue.push({
+      id: `create-${Date.now()}`,
+      type: "create",
+      tempLeadId: tempId,
+      payload,
+      createdAt: now,
+    });
+    savePendingQueue(queue);
+    saveCachedLeads([offlineLead, ...loadCachedLeads()]);
+    return { lead: offlineLead, queuedOffline: true };
+  }
+}
+
+export async function updateLead(
+  leadId: number,
+  payload: Partial<LeadPayload>
+): Promise<{ lead: Lead; queuedOffline: boolean }> {
+  if (leadId < 0) {
+    // Lead only exists in offline queue right now
+    const queue = loadPendingQueue();
+    const updatedQueue = queue.map((item) => {
+      if (item.type === "create" && item.tempLeadId === leadId) {
+        return { ...item, payload: { ...item.payload, ...payload } };
+      }
+      return item;
+    });
+    savePendingQueue(updatedQueue);
+    const cached = loadCachedLeads();
+    let updatedLead: Lead | null = null;
+    const nextCached = cached.map((l) => {
+      if (l.id !== leadId) return l;
+      updatedLead = {
+        ...l,
+        ...payload,
+        whatsapp_number:
+          payload.whatsapp_same_as_phone ?? l.whatsapp_same_as_phone
+            ? payload.phone ?? l.phone
+            : payload.whatsapp_number !== undefined
+            ? payload.whatsapp_number
+            : l.whatsapp_number,
+        updated_at: new Date().toISOString(),
+        _pendingSync: true,
+      } as Lead;
+      return updatedLead;
+    });
+    saveCachedLeads(nextCached);
+    if (!updatedLead) throw new Error("Lead not found in local cache.");
+    return { lead: updatedLead, queuedOffline: true };
+  }
+
+  try {
+    const lead = await requestJson<Lead>(`/api/leads/${leadId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    const cached = loadCachedLeads();
+    saveCachedLeads(cached.map((l) => (l.id === lead.id ? lead : l)));
+    return { lead, queuedOffline: false };
+  } catch (err) {
+    if (!isNetworkFailure(err)) {
+      throw err;
+    }
+    const now = new Date().toISOString();
+    const queue = loadPendingQueue();
+    queue.push({
+      id: `update-${leadId}-${Date.now()}`,
+      type: "update",
+      leadId,
+      payload,
+      createdAt: now,
+    });
+    savePendingQueue(queue);
+
+    let updatedLead: Lead | null = null;
+    const nextCached = loadCachedLeads().map((l) => {
+      if (l.id !== leadId) return l;
+      updatedLead = {
+        ...l,
+        ...payload,
+        updated_at: now,
+        _pendingSync: true,
+      } as Lead;
+      return updatedLead;
+    });
+    saveCachedLeads(nextCached);
+    if (!updatedLead) throw err;
+    return { lead: updatedLead, queuedOffline: true };
+  }
+}
+
+export async function logLeadCall(
+  leadId: number,
+  payload: CallLogPayload
+): Promise<{ lead: Lead; queuedOffline: boolean }> {
+  try {
+    const resp = await requestJson<{ call_log: unknown; lead: Lead }>(`/api/leads/${leadId}/calls`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const cached = loadCachedLeads();
+    saveCachedLeads(cached.map((l) => (l.id === resp.lead.id ? resp.lead : l)));
+    return { lead: resp.lead, queuedOffline: false };
+  } catch (err) {
+    if (!isNetworkFailure(err)) {
+      throw err;
+    }
+    const now = payload.called_at || new Date().toISOString();
+    const queue = loadPendingQueue();
+    queue.push({
+      id: `call-${leadId}-${Date.now()}`,
+      type: "call",
+      leadId,
+      payload: { ...payload, called_at: now },
+      createdAt: now,
+    });
+    savePendingQueue(queue);
+
+    let updatedLead: Lead | null = null;
+    const nextCached = loadCachedLeads().map((l) => {
+      if (l.id !== leadId) return l;
+      const newCall = {
+        id: -Date.now(),
+        lead_id: leadId,
+        called_at: now,
+        outcome: payload.outcome,
+        note: payload.note || null,
+        created_at: now,
+      };
+      updatedLead = {
+        ...l,
+        status: payload.status ?? l.status,
+        next_follow_up_at: payload.clear_follow_up
+          ? null
+          : payload.next_follow_up_at !== undefined
+          ? payload.next_follow_up_at
+          : l.next_follow_up_at,
+        summary: payload.summary !== undefined ? payload.summary : l.summary,
+        updated_at: now,
+        call_logs: [newCall, ...(l.call_logs || [])],
+        _pendingSync: true,
+      };
+      return updatedLead;
+    });
+    saveCachedLeads(nextCached);
+    if (!updatedLead) throw err;
+    return { lead: updatedLead, queuedOffline: true };
+  }
+}
+
+export async function deleteLead(leadId: number): Promise<{ queuedOffline: boolean }> {
+  if (leadId < 0) {
+    const queue = loadPendingQueue().filter(
+      (item) =>
+        !(item.type === "create" && item.tempLeadId === leadId) &&
+        !(item.type === "call" && item.leadId === leadId)
+    );
+    savePendingQueue(queue);
+    saveCachedLeads(loadCachedLeads().filter((l) => l.id !== leadId));
+    return { queuedOffline: true };
+  }
+
+  try {
+    await requestJson<void>(`/api/leads/${leadId}`, { method: "DELETE" });
+    saveCachedLeads(loadCachedLeads().filter((l) => l.id !== leadId));
+    return { queuedOffline: false };
+  } catch (err) {
+    if (!isNetworkFailure(err)) {
+      throw err;
+    }
+    const queue = loadPendingQueue();
+    queue.push({
+      id: `delete-${leadId}-${Date.now()}`,
+      type: "delete",
+      leadId,
+      createdAt: new Date().toISOString(),
+    });
+    savePendingQueue(queue);
+    saveCachedLeads(loadCachedLeads().filter((l) => l.id !== leadId));
+    return { queuedOffline: true };
+  }
+}
+
+export async function syncPendingMutations(): Promise<{ synced: number; remaining: number }> {
+  const queue = loadPendingQueue();
+  if (queue.length === 0) return { synced: 0, remaining: 0 };
+
+  const tempIdMap = new Map<number, number>();
+  const remaining: PendingMutation[] = [];
+  let synced = 0;
+
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    try {
+      if (item.type === "create") {
+        const created = await requestJson<Lead>("/api/leads", {
+          method: "POST",
+          body: JSON.stringify({ ...item.payload, allow_duplicate: true }),
+        });
+        tempIdMap.set(item.tempLeadId, created.id);
+        synced++;
+      } else if (item.type === "update") {
+        const targetId = tempIdMap.get(item.leadId) ?? item.leadId;
+        await requestJson<Lead>(`/api/leads/${targetId}`, {
+          method: "PATCH",
+          body: JSON.stringify(item.payload),
+        });
+        synced++;
+      } else if (item.type === "call") {
+        const targetId = tempIdMap.get(item.leadId) ?? item.leadId;
+        await requestJson(`/api/leads/${targetId}/calls`, {
+          method: "POST",
+          body: JSON.stringify(item.payload),
+        });
+        synced++;
+      } else if (item.type === "delete") {
+        const targetId = tempIdMap.get(item.leadId) ?? item.leadId;
+        await requestJson(`/api/leads/${targetId}`, { method: "DELETE" });
+        synced++;
+      }
+    } catch (err) {
+      if (isNetworkFailure(err)) {
+        remaining.push(...queue.slice(i));
+        break;
+      }
+      // Drop unrecoverable 4xx conflict/not-found mutations so queue doesn't block forever
+    }
+  }
+
+  savePendingQueue(remaining);
+  return { synced, remaining: remaining.length };
+}
+
+export function getBackendCsvExportUrl(statusFilter?: string, search?: string): string {
+  const params = new URLSearchParams();
+  if (statusFilter && statusFilter !== "All") params.set("status", statusFilter);
+  if (search && search.trim()) params.set("search", search.trim());
+  const qs = params.toString();
+  return `${API_BASE_URL}/api/leads/export${qs ? `?${qs}` : ""}`;
+}

@@ -1,0 +1,687 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Archive,
+  CalendarClock,
+  CheckCircle2,
+  Clock,
+  Inbox,
+  Plus,
+} from "lucide-react";
+import {
+  createLead,
+  deleteLead,
+  fetchLeads,
+  getPendingCount,
+  logLeadCall,
+  syncPendingMutations,
+  updateLead,
+} from "./api/client";
+import { BottomNav } from "./components/BottomNav";
+import { CallLogModal } from "./components/CallLogModal";
+import { ExportSettingsView } from "./components/ExportSettingsView";
+import { LeadCard } from "./components/LeadCard";
+import { LeadDetail } from "./components/LeadDetail";
+import { LeadDrawer } from "./components/LeadDrawer";
+import { PipelineView } from "./components/PipelineView";
+import { StatusFilterValue, StatusPills } from "./components/StatusPills";
+import { TopBar } from "./components/TopBar";
+import { CallLogPayload, Lead, LeadPayload, NavTab } from "./types";
+import { classifyFollowUp } from "./utils/dates";
+import { checkAndNotifyDueLeads, getNotificationsEnabled } from "./utils/notifications";
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
+export default function App() {
+  const [leads, setLeads] = useState<Lead[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [isOfflineCache, setIsOfflineCache] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(getPendingCount());
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<NavTab>("today");
+  const [statusFilter, setStatusFilter] = useState<StatusFilterValue>("All");
+  const [search, setSearch] = useState("");
+
+  const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingLead, setEditingLead] = useState<Lead | null>(null);
+  const [callModalLead, setCallModalLead] = useState<Lead | null>(null);
+
+  const [notificationsEnabled, setNotificationsEnabled] = useState(getNotificationsEnabled());
+  const [toast, setToast] = useState<string | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const refreshLeads = useCallback(async (syncFirst = false) => {
+    setLoadError(null);
+    try {
+      if (syncFirst && getPendingCount() > 0) {
+        setIsSyncing(true);
+        const syncRes = await syncPendingMutations();
+        setPendingSyncCount(syncRes.remaining);
+        if (syncRes.synced > 0) {
+          showToast(`Synced ${syncRes.synced} offline change(s).`);
+        }
+      }
+      const { leads: fetched, fromCache } = await fetchLeads();
+      setLeads(fetched);
+      setIsOfflineCache(fromCache);
+      setPendingSyncCount(getPendingCount());
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Could not load leads.");
+    } finally {
+      setIsSyncing(false);
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    refreshLeads(true);
+  }, [refreshLeads]);
+
+  // Auto-sync when browser regains connectivity
+  useEffect(() => {
+    const handleOnline = () => {
+      refreshLeads(true);
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [refreshLeads]);
+
+  // PWA install prompt listener
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", handler);
+    return () => window.removeEventListener("beforeinstallprompt", handler);
+  }, []);
+
+  // Periodic follow-up notification checker
+  useEffect(() => {
+    if (!notificationsEnabled || leads.length === 0) return;
+    checkAndNotifyDueLeads(leads);
+    const interval = window.setInterval(() => {
+      checkAndNotifyDueLeads(leads);
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, [notificationsEnabled, leads]);
+
+  // Instant client-side search & status filtering
+  const filteredLeads = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return leads.filter((lead) => {
+      if (statusFilter !== "All" && lead.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        lead.business_name.toLowerCase().includes(q) ||
+        (lead.contact_person || "").toLowerCase().includes(q) ||
+        lead.phone.toLowerCase().includes(q) ||
+        (lead.whatsapp_number || "").toLowerCase().includes(q) ||
+        (lead.summary || "").toLowerCase().includes(q)
+      );
+    });
+  }, [leads, statusFilter, search]);
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      All: leads.length,
+      New: 0,
+      Interested: 0,
+      "Follow-Up": 0,
+      Converted: 0,
+      "Not Interested": 0,
+    };
+    for (const l of leads) {
+      counts[l.status] = (counts[l.status] || 0) + 1;
+    }
+    return counts;
+  }, [leads]);
+
+  const { overdueLeads, dueTodayLeads, upcomingLeads, activeUnscheduledLeads } = useMemo(() => {
+    const now = new Date();
+    const overdue: Lead[] = [];
+    const today: Lead[] = [];
+    const upcoming: Lead[] = [];
+    const unscheduled: Lead[] = [];
+
+    for (const lead of filteredLeads) {
+      if (lead.status === "Not Interested") continue;
+      const bucket = classifyFollowUp(lead, now);
+      if (bucket === "overdue") overdue.push(lead);
+      else if (bucket === "today") today.push(lead);
+      else if (bucket === "upcoming") upcoming.push(lead);
+      else if (lead.status !== "Converted") unscheduled.push(lead);
+    }
+
+    const byFollowUpAsc = (a: Lead, b: Lead) =>
+      new Date(a.next_follow_up_at || 0).getTime() - new Date(b.next_follow_up_at || 0).getTime();
+
+    overdue.sort(byFollowUpAsc);
+    today.sort(byFollowUpAsc);
+    upcoming.sort(byFollowUpAsc);
+
+    return {
+      overdueLeads: overdue,
+      dueTodayLeads: today,
+      upcomingLeads: upcoming,
+      activeUnscheduledLeads: unscheduled,
+    };
+  }, [filteredLeads]);
+
+  const priorityDueLeads = useMemo(
+    () => [...overdueLeads, ...dueTodayLeads],
+    [overdueLeads, dueTodayLeads]
+  );
+
+  const globalDueCount = useMemo(() => {
+    const now = new Date();
+    return leads.filter((l) => {
+      const b = classifyFollowUp(l, now);
+      return b === "overdue" || b === "today";
+    }).length;
+  }, [leads]);
+
+  const archiveLeads = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return leads.filter((l) => {
+      if (l.status !== "Not Interested") return false;
+      if (!q) return true;
+      return (
+        l.business_name.toLowerCase().includes(q) ||
+        (l.contact_person || "").toLowerCase().includes(q) ||
+        l.phone.toLowerCase().includes(q) ||
+        (l.summary || "").toLowerCase().includes(q)
+      );
+    });
+  }, [leads, search]);
+
+  const allLeadsExcludingArchiveUnlessFiltered = useMemo(() => {
+    if (statusFilter === "Not Interested") return filteredLeads;
+    if (statusFilter === "All") {
+      return filteredLeads.filter((l) => l.status !== "Not Interested");
+    }
+    return filteredLeads;
+  }, [filteredLeads, statusFilter]);
+
+  const selectedLead = useMemo(
+    () => leads.find((l) => l.id === selectedLeadId) || null,
+    [leads, selectedLeadId]
+  );
+
+  // Auto-select first visible lead on desktop when none selected
+  useEffect(() => {
+    if (selectedLeadId && leads.some((l) => l.id === selectedLeadId)) return;
+    if (priorityDueLeads.length > 0) {
+      setSelectedLeadId(priorityDueLeads[0].id);
+    } else if (upcomingLeads.length > 0) {
+      setSelectedLeadId(upcomingLeads[0].id);
+    } else if (leads.length > 0) {
+      setSelectedLeadId(leads[0].id);
+    } else {
+      setSelectedLeadId(null);
+    }
+  }, [leads, selectedLeadId, priorityDueLeads, upcomingLeads]);
+
+  function handleSelectLead(lead: Lead) {
+    setSelectedLeadId(lead.id);
+    setMobileDetailOpen(true);
+  }
+
+  function handleOpenAddDrawer() {
+    setEditingLead(null);
+    setDrawerOpen(true);
+  }
+
+  function handleOpenEditDrawer(lead: Lead) {
+    setEditingLead(lead);
+    setDrawerOpen(true);
+  }
+
+  async function handleSaveLead(payload: LeadPayload, editingLeadId?: number) {
+    if (editingLeadId !== undefined) {
+      const { lead, queuedOffline } = await updateLead(editingLeadId, payload);
+      setLeads((prev) => prev.map((l) => (l.id === editingLeadId ? lead : l)));
+      setSelectedLeadId(lead.id);
+      setPendingSyncCount(getPendingCount());
+      setIsOfflineCache(queuedOffline);
+      showToast(queuedOffline ? "Updated offline (will sync)." : "Lead updated.");
+    } else {
+      const { lead, queuedOffline } = await createLead(payload);
+      setLeads((prev) => [lead, ...prev]);
+      setSelectedLeadId(lead.id);
+      setPendingSyncCount(getPendingCount());
+      setIsOfflineCache(queuedOffline);
+      showToast(
+        queuedOffline
+          ? "Saved offline (will sync)."
+          : lead.duplicate_warning || "Lead added."
+      );
+    }
+  }
+
+  async function handleLogCallSubmit(leadId: number, payload: CallLogPayload) {
+    const { lead, queuedOffline } = await logLeadCall(leadId, payload);
+    setLeads((prev) => prev.map((l) => (l.id === leadId ? lead : l)));
+    setSelectedLeadId(lead.id);
+    setPendingSyncCount(getPendingCount());
+    setIsOfflineCache(queuedOffline);
+    showToast(queuedOffline ? "Call logged offline (will sync)." : "Call logged.");
+  }
+
+  async function handleQuickReschedule(lead: Lead, nextIso: string) {
+    const nextStatus = lead.status === "New" ? "Follow-Up" : lead.status;
+    const { lead: updated, queuedOffline } = await updateLead(lead.id, {
+      next_follow_up_at: nextIso,
+      status: nextStatus,
+    });
+    setLeads((prev) => prev.map((l) => (l.id === lead.id ? updated : l)));
+    setPendingSyncCount(getPendingCount());
+    showToast(queuedOffline ? "Rescheduled offline." : "Follow-up rescheduled.");
+  }
+
+  async function handleDeleteLead(lead: Lead) {
+    const { queuedOffline } = await deleteLead(lead.id);
+    setLeads((prev) => prev.filter((l) => l.id !== lead.id));
+    if (selectedLeadId === lead.id) {
+      setSelectedLeadId(null);
+      setMobileDetailOpen(false);
+    }
+    setPendingSyncCount(getPendingCount());
+    showToast(queuedOffline ? "Deleted offline." : "Lead deleted.");
+  }
+
+  async function handleInstallPwa() {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === "accepted") {
+      setInstallPrompt(null);
+    }
+  }
+
+  const showMasterDetail =
+    activeTab === "today" || activeTab === "all" || activeTab === "archive";
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] pb-24 lg:pb-8">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          setMobileDetailOpen(false);
+        }}
+        search={search}
+        onSearchChange={setSearch}
+        onAddLead={handleOpenAddDrawer}
+        dueCount={globalDueCount}
+        archiveCount={statusCounts["Not Interested"] || 0}
+        isOfflineCache={isOfflineCache}
+        pendingSyncCount={pendingSyncCount}
+        isSyncing={isSyncing}
+        onSyncNow={() => refreshLeads(true)}
+        notificationsEnabled={notificationsEnabled}
+      />
+
+      {/* Toast notification */}
+      {toast && (
+        <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 lg:bottom-6">
+          <div className="flex items-center gap-2 rounded-full bg-slate-900 px-4 py-2 text-xs font-medium text-white shadow-lg">
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+            <span>{toast}</span>
+          </div>
+        </div>
+      )}
+
+      <main className="mx-auto max-w-7xl px-3 pt-3 sm:px-6 sm:pt-5">
+        {/* Horizontal Status Filter Pills on list views */}
+        {(activeTab === "today" || activeTab === "all") && (
+          <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <StatusPills
+              selected={statusFilter}
+              onSelect={setStatusFilter}
+              counts={statusCounts}
+              hideNotInterested={activeTab === "today"}
+            />
+
+            {/* Quick archive link on mobile/tablet inside All Leads */}
+            {activeTab === "all" && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("archive")}
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 self-start rounded-full border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-600 hover:bg-slate-50 lg:hidden cursor-pointer"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>Not Interested ({statusCounts["Not Interested"] || 0})</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {loadError && leads.length === 0 ? (
+          <div className="rounded-xl border border-red-200 bg-white p-6 text-center">
+            <p className="text-sm font-medium text-red-700">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => refreshLeads(false)}
+              className="mt-3 h-10 rounded-lg bg-slate-900 px-4 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+            >
+              Retry Connection
+            </button>
+          </div>
+        ) : loading ? (
+          <div className="space-y-3">
+            {[1, 2, 3].map((i) => (
+              <div
+                key={i}
+                className="h-32 animate-pulse rounded-xl border border-slate-200 bg-white p-4"
+              />
+            ))}
+          </div>
+        ) : activeTab === "pipeline" ? (
+          <PipelineView
+            leads={filteredLeads}
+            onSelectLead={(lead) => {
+              setSelectedLeadId(lead.id);
+              setMobileDetailOpen(true);
+            }}
+            onQuickLogCall={(lead) => setCallModalLead(lead)}
+          />
+        ) : activeTab === "export" ? (
+          <ExportSettingsView
+            leads={leads}
+            isOfflineCache={isOfflineCache}
+            pendingSyncCount={pendingSyncCount}
+            isSyncing={isSyncing}
+            onSyncNow={() => refreshLeads(true)}
+            notificationsEnabled={notificationsEnabled}
+            onNotificationsChange={setNotificationsEnabled}
+            canInstallPwa={Boolean(installPrompt)}
+            onInstallPwa={handleInstallPwa}
+          />
+        ) : (
+          /* Master-Detail Two-Column Layout on Desktop, Stacked List on Mobile */
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            {/* Master Column */}
+            <div className="space-y-6 lg:col-span-7 xl:col-span-7">
+              {activeTab === "today" && (
+                <>
+                  {/* Priority: Due Today / Overdue */}
+                  <section className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <CalendarClock className="h-4 w-4 text-slate-800" />
+                        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-800">
+                          Due Today / Overdue
+                        </h2>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {overdueLeads.length > 0 && (
+                          <span className="rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700 tabular-nums">
+                            {overdueLeads.length} Overdue
+                          </span>
+                        )}
+                        <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-slate-700 tabular-nums">
+                          {priorityDueLeads.length} Total
+                        </span>
+                      </div>
+                    </div>
+
+                    {priorityDueLeads.length === 0 ? (
+                      <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center">
+                        <p className="text-sm font-medium text-slate-700">
+                          You are all caught up for today!
+                        </p>
+                        <p className="mt-1 text-xs text-slate-500">
+                          No overdue or today follow-ups match your filter.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleOpenAddDrawer}
+                          className="mt-3 inline-flex h-10 items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>Add New Lead</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {priorityDueLeads.map((lead) => (
+                          <LeadCard
+                            key={lead.id}
+                            lead={lead}
+                            selected={selectedLead?.id === lead.id}
+                            onSelect={handleSelectLead}
+                            onQuickLogCall={setCallModalLead}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Upcoming Follow-Ups (2-3 day & future callbacks) */}
+                  <section className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Clock className="h-4 w-4 text-slate-600" />
+                        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-600">
+                          Upcoming Callbacks
+                        </h2>
+                      </div>
+                      <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-slate-700 tabular-nums">
+                        {upcomingLeads.length}
+                      </span>
+                    </div>
+
+                    {upcomingLeads.length === 0 ? (
+                      <div className="rounded-xl border border-slate-200 bg-white p-4 text-center text-xs text-slate-500">
+                        No upcoming callbacks scheduled yet.
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {upcomingLeads.map((lead) => (
+                          <LeadCard
+                            key={lead.id}
+                            lead={lead}
+                            selected={selectedLead?.id === lead.id}
+                            onSelect={handleSelectLead}
+                            onQuickLogCall={setCallModalLead}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Unscheduled active leads (New / Interested without a reminder set) */}
+                  {activeUnscheduledLeads.length > 0 && (
+                    <section className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Inbox className="h-4 w-4 text-slate-500" />
+                          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500">
+                            Needs Follow-Up Date
+                          </h2>
+                        </div>
+                        <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-slate-700 tabular-nums">
+                          {activeUnscheduledLeads.length}
+                        </span>
+                      </div>
+                      <div className="space-y-2.5">
+                        {activeUnscheduledLeads.map((lead) => (
+                          <LeadCard
+                            key={lead.id}
+                            lead={lead}
+                            selected={selectedLead?.id === lead.id}
+                            onSelect={handleSelectLead}
+                            onQuickLogCall={setCallModalLead}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                </>
+              )}
+
+              {activeTab === "all" && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-700">
+                      Active Leads ({allLeadsExcludingArchiveUnlessFiltered.length})
+                    </h2>
+                    <span className="text-xs text-slate-500">
+                      Not Interested kept in Archive
+                    </span>
+                  </div>
+
+                  {allLeadsExcludingArchiveUnlessFiltered.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
+                      <p className="text-sm font-medium text-slate-700">No leads found</p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        Try clearing search/filters or add a new lead.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {allLeadsExcludingArchiveUnlessFiltered.map((lead) => (
+                        <LeadCard
+                          key={lead.id}
+                          lead={lead}
+                          selected={selectedLead?.id === lead.id}
+                          onSelect={handleSelectLead}
+                          onQuickLogCall={setCallModalLead}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {activeTab === "archive" && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Archive className="h-4 w-4 text-slate-600" />
+                      <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-700">
+                        Not Interested Archive ({archiveLeads.length})
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("all")}
+                      className="text-xs font-medium text-slate-600 hover:text-slate-900 lg:hidden cursor-pointer"
+                    >
+                      ← Back to All Leads
+                    </button>
+                  </div>
+
+                  {archiveLeads.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center text-xs text-slate-500">
+                      No archived "Not Interested" leads match your search.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {archiveLeads.map((lead) => (
+                        <LeadCard
+                          key={lead.id}
+                          lead={lead}
+                          selected={selectedLead?.id === lead.id}
+                          onSelect={handleSelectLead}
+                          onQuickLogCall={setCallModalLead}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+            </div>
+
+            {/* Desktop Detail Inspector Column */}
+            {showMasterDetail && (
+              <aside className="hidden lg:block lg:col-span-5">
+                <div className="sticky top-[132px] h-[calc(100vh-156px)] overflow-hidden rounded-xl border border-slate-200 bg-white shadow-[0_1px_3px_rgba(15,23,42,0.04)]">
+                  {selectedLead ? (
+                    <LeadDetail
+                      lead={selectedLead}
+                      onEdit={handleOpenEditDrawer}
+                      onLogCall={setCallModalLead}
+                      onQuickReschedule={handleQuickReschedule}
+                      onDelete={handleDeleteLead}
+                    />
+                  ) : (
+                    <div className="flex h-full flex-col items-center justify-center p-8 text-center">
+                      <p className="text-sm font-medium text-slate-700">Select a lead to inspect</p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        View call history, send WhatsApp templates, or log a quick callback.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </aside>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Mobile / Pipeline Detail Sheet */}
+      {mobileDetailOpen && selectedLead && (
+        <div
+          className={`fixed inset-0 z-40 bg-white ${
+            activeTab === "pipeline" ? "" : "lg:hidden"
+          }`}
+        >
+          <LeadDetail
+            lead={selectedLead}
+            onEdit={handleOpenEditDrawer}
+            onLogCall={setCallModalLead}
+            onQuickReschedule={handleQuickReschedule}
+            onDelete={handleDeleteLead}
+            onCloseMobile={() => setMobileDetailOpen(false)}
+          />
+        </div>
+      )}
+
+      {/* Mobile Bottom Navigation */}
+      <BottomNav
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          setActiveTab(tab);
+          setMobileDetailOpen(false);
+        }}
+        dueCount={globalDueCount}
+      />
+
+      {/* Add / Edit Slide-Over Drawer / Bottom Sheet */}
+      <LeadDrawer
+        isOpen={drawerOpen}
+        editingLead={editingLead}
+        onClose={() => setDrawerOpen(false)}
+        onSave={handleSaveLead}
+        onSelectExistingLead={(existingId) => {
+          setSelectedLeadId(existingId);
+          setMobileDetailOpen(true);
+          setActiveTab("all");
+        }}
+      />
+
+      {/* Log Call Modal */}
+      <CallLogModal
+        lead={callModalLead}
+        onClose={() => setCallModalLead(null)}
+        onSubmit={handleLogCallSubmit}
+      />
+    </div>
+  );
+}
