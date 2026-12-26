@@ -235,6 +235,28 @@ def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
             purge = client.delete("/api/recordings").json()
             assert purge["purged"] == 1
             assert client.get(f"/api/recordings/{rec_id}").status_code == 404
+
+            # Async background AI job flow (/api/ai/jobs -> poll GET /api/ai/jobs/{id})
+            import time
+
+            job_resp = client.post(
+                "/api/ai/jobs",
+                data={"phone": "+91 97777 88888", "duration_seconds": "120", "auto_save": "true"},
+                files={"audio": ("long_call.m4a", b"FAKE_LONG_AUDIO", "audio/m4a")},
+            )
+            assert job_resp.status_code == 202
+            job_id = job_resp.json()["job_id"]
+            job_data = None
+            for _ in range(25):
+                poll = client.get(f"/api/ai/jobs/{job_id}")
+                assert poll.status_code == 200
+                job_data = poll.json()
+                if job_data["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.1)
+            assert job_data is not None and job_data["status"] == "completed", job_data
+            assert job_data["result"]["saved_lead"]["business_name"] == "Sunrise Bakery"
+            assert len(job_data["result"]["saved_lead"]["call_logs"]) == 2
         finally:
             ai_calls._run_gemini_audio_analysis = orig_fn
 

@@ -51,6 +51,7 @@ export function AIVoiceModal({
   const [audioFilename, setAudioFilename] = useState<string>("voice-note.webm");
 
   const [analyzing, setAnalyzing] = useState(false);
+  const [analyzeStatus, setAnalyzeStatus] = useState("Gemini AI Reading Audio...");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<AIExtractionResult | null>(null);
@@ -195,6 +196,7 @@ export function AIVoiceModal({
         durationSeconds: recordSeconds || null,
         mode,
         autoSave: false,
+        onProgress: (txt) => setAnalyzeStatus(txt),
       });
       setExtracted(res);
       setBusinessName(res.business_name || targetLead?.business_name || "");
@@ -401,7 +403,7 @@ export function AIVoiceModal({
               className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
             >
               <Sparkles className="h-4 w-4" />
-              <span>{analyzing ? "Gemini AI Reading Audio..." : "Analyze with AI & Auto-Fill"}</span>
+              <span>{analyzing ? analyzeStatus : "Analyze with AI & Auto-Fill"}</span>
             </button>
           )}
 

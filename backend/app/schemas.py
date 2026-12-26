@@ -287,3 +287,15 @@ class AIExtractionOut(BaseModel):
     saved_lead: Optional[LeadOut] = None
     skipped_reason: Optional[str] = None
 
+
+class AIJobCreateOut(BaseModel):
+    job_id: int
+    status: str
+
+
+class AIJobStatusOut(BaseModel):
+    job_id: int
+    status: str
+    error_detail: Optional[str] = None
+    result: Optional[AIExtractionOut] = None
+

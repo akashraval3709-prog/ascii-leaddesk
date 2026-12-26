@@ -1,11 +1,13 @@
 import base64
 import json
 import logging
+import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -15,9 +17,9 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
-from app.database import get_db
-from app.models import CALL_OUTCOMES, LEAD_STATUSES, CallLog, CallRecording, IgnoredNumber, Lead
-from app.schemas import AIExtractionOut, LeadOut, LeadSummaryRef
+from app.database import get_db, get_session_factory
+from app.models import CALL_OUTCOMES, LEAD_STATUSES, AIJob, CallLog, CallRecording, Lead
+from app.schemas import AIExtractionOut, AIJobCreateOut, AIJobStatusOut, LeadOut, LeadSummaryRef
 from app.utils import ensure_utc, normalize_phone, utc_now
 
 logger = logging.getLogger("ascii_leaddesk.ai")
@@ -39,70 +41,6 @@ _EXT_TO_MIME = {
     ".3gp": "audio/3gpp",
 }
 
-_TRANSCODE_EXTS = {".awb", ".amr", ".3gp"}
-_TRANSCODE_MIMES = {"audio/amr", "audio/amr-wb", "audio/3gpp"}
-
-
-def _transcode_to_mp3_if_needed(
-    audio_bytes: bytes,
-    filename: Optional[str],
-    mime_type: str,
-) -> Tuple[bytes, str, str]:
-    """Convert .awb/.amr/.3gp or large audio (>10MB) into compact 24kbps mono MP3 for Gemini & playback."""
-    ext = Path(filename or "").suffix.lower()
-    needs_transcode = (
-        ext in _TRANSCODE_EXTS
-        or mime_type in _TRANSCODE_MIMES
-        or len(audio_bytes) > 10 * 1024 * 1024
-    )
-    if not needs_transcode:
-        return audio_bytes, mime_type, filename or "recording.m4a"
-
-    try:
-        import imageio_ffmpeg
-
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        logger.warning("imageio-ffmpeg unavailable; falling back to raw audio.")
-        fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
-        return audio_bytes, fallback_mime, filename or "recording.aac"
-
-    in_suffix = ext if ext else ".awb"
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_path = Path(tmpdir) / f"input{in_suffix}"
-            out_path = Path(tmpdir) / "output.mp3"
-            in_path.write_bytes(audio_bytes)
-            proc = subprocess.run(
-                [
-                    ffmpeg_exe,
-                    "-y",
-                    "-i",
-                    str(in_path),
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-b:a",
-                    "24k",
-                    str(out_path),
-                ],
-                capture_output=True,
-                timeout=120,
-            )
-            if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-                mp3_bytes = out_path.read_bytes()
-                new_name = (Path(filename or "recording").stem or "recording") + ".mp3"
-                return mp3_bytes, "audio/mp3", new_name
-
-            logger.warning("ffmpeg transcode failed: %s", proc.stderr.decode(errors="ignore")[:300])
-            fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
-            return audio_bytes, fallback_mime, filename or "recording.aac"
-    except Exception:
-        logger.exception("Unexpected error during ffmpeg audio transcode.")
-        fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
-        return audio_bytes, fallback_mime, filename or "recording.aac"
-
 _MIME_NORMALIZE = {
     "audio/mp4": "audio/m4a",
     "audio/x-m4a": "audio/m4a",
@@ -112,12 +50,15 @@ _MIME_NORMALIZE = {
     "video/webm": "audio/webm",
 }
 
+_TRANSCODE_EXTS = {".awb", ".amr", ".3gp"}
+_TRANSCODE_MIMES = {"audio/amr", "audio/amr-wb", "audio/3gpp"}
+
 _AI_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "is_business_call": {
             "type": "boolean",
-            "description": "True if this is a business/client discussion about websites, apps, marketing, branding, pricing, proposals, or client follow-up. False if purely personal/family chat.",
+            "description": "True if this is a business/client discussion about websites, apps, marketing, branding, pricing, proposals, or client follow-up. False if purely personal/family chat or silent audio.",
         },
         "business_name": {"type": "string"},
         "contact_person": {"type": "string"},
@@ -166,15 +107,101 @@ def _parse_iso_dt(raw: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def _run_gemini_audio_analysis(
-    audio_bytes: bytes,
+async def _stream_upload_to_workdir(upload: UploadFile, max_bytes: int) -> Tuple[Path, Path, int]:
+    """Stream uploaded audio directly to a temp directory on disk in 64 KB chunks."""
+    workdir = Path(tempfile.mkdtemp(prefix="leaddesk_audio_"))
+    ext = Path(upload.filename or "recording.m4a").suffix.lower() or ".m4a"
+    raw_path = workdir / f"raw_input{ext}"
+    total = 0
+
+    try:
+        with open(raw_path, "wb") as out_f:
+            while True:
+                chunk = await upload.read(65_536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"Audio file exceeds {max_bytes // (1024 * 1024)} MB limit.",
+                    )
+                out_f.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+        return workdir, raw_path, total
+    except Exception:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+
+
+def _transcode_file_to_mp3_if_needed(
+    raw_path: Path,
+    workdir: Path,
+    filename: Optional[str],
     mime_type: str,
-    tz_offset_minutes: int,
-    mode: str,
-    caller_phone: Optional[str],
-    existing_lead_name: Optional[str],
+) -> Tuple[Path, str, str]:
+    """Convert .awb/.amr/.3gp or large audio (>10MB) into compact 24kbps mono MP3 on disk."""
+    ext = Path(filename or "").suffix.lower()
+    size_bytes = raw_path.stat().st_size if raw_path.exists() else 0
+    needs_transcode = (
+        ext in _TRANSCODE_EXTS
+        or mime_type in _TRANSCODE_MIMES
+        or size_bytes > 10 * 1024 * 1024
+    )
+    if not needs_transcode:
+        return raw_path, mime_type, filename or raw_path.name
+
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        logger.warning("imageio-ffmpeg unavailable; falling back to raw audio.")
+        fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
+        return raw_path, fallback_mime, filename or "recording.aac"
+
+    out_path = workdir / "compressed.mp3"
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-i",
+                str(raw_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "24k",
+                str(out_path),
+            ],
+            capture_output=True,
+            timeout=300,
+        )
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            new_name = (Path(filename or "recording").stem or "recording") + ".mp3"
+            return out_path, "audio/mp3", new_name
+
+        logger.warning("ffmpeg transcode failed: %s", proc.stderr.decode(errors="ignore")[:300])
+    except Exception:
+        logger.exception("Unexpected error during ffmpeg audio transcode.")
+
+    fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
+    return raw_path, fallback_mime, filename or "recording.aac"
+
+
+def _run_gemini_audio_analysis(
+    audio_bytes: Optional[bytes] = None,
+    audio_path: Optional[Path] = None,
+    mime_type: str = "audio/m4a",
+    tz_offset_minutes: int = 330,
+    mode: str = "recording",
+    caller_phone: Optional[str] = None,
+    existing_lead_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    from google import genai  # lazy import so tests without key run cleanly
+    from google import genai
 
     settings = get_settings()
     if not settings.gemini_api_key:
@@ -202,7 +229,7 @@ def _run_gemini_audio_analysis(
 
     prompt = (
         "You are the CRM assistant for ASCII WEB STUDIO (a web design & development agency).\n"
-        "Listen carefully to this audio (which may be in Gujarati, Hindi, English, or mixed Hinglish/Gujlish).\n"
+        "Listen carefully to this entire audio (which may be in Gujarati, Hindi, English, or mixed Hinglish/Gujlish, and may be short or very long).\n"
         + "\n".join(context_lines)
         + "\n\nCRITICAL RULE: Never invent or hallucinate names, numbers, or conversations. "
         "If the audio contains only silence, static, or unintelligible noise with no spoken words, "
@@ -213,33 +240,39 @@ def _run_gemini_audio_analysis(
         "2. business_name: Business or client company name (use matched existing client name if known, or best name mentioned; empty string if unknown).\n"
         "3. contact_person: Person's name if mentioned, else empty string.\n"
         "4. phone: Phone number if spoken, else empty string.\n"
-        "5. summary: Concise 1-2 sentence English summary of requirements, budget, and status.\n"
-        "6. call_note: Concise 1-sentence note for the call history log.\n"
+        "5. summary: Concise 1-3 sentence English summary covering all key requirements, budget, and decisions discussed.\n"
+        "6. call_note: Concise 1-2 sentence note for the call history log.\n"
         "7. call_outcome: Best matching outcome from the enum.\n"
         "8. status: Best matching lead status from the enum.\n"
         f"9. next_follow_up_iso: If a callback day/time was agreed (e.g. 'tomorrow 10 AM', 'kal', 'parmadivse', 'Monday'), resolve it relative to {local_now.strftime('%Y-%m-%d %H:%M')} in {tz_label} and output full ISO-8601 with offset (e.g. {local_now.strftime('%Y-%m-%d')}T10:00:00{sign}{abs(offset_hours):02d}:{offset_mins:02d}). If no follow-up date was mentioned, return empty string.\n"
-        "10. transcript: Clean readable transcript or bullet summary of what was spoken."
+        "10. transcript: Clean readable transcript or key bullet summary of what was spoken."
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)
+    file_size = audio_path.stat().st_size if audio_path else len(audio_bytes or b"")
 
-    # Use Gemini Files API for large recordings (>15 MB), inline base64 for smaller files
     uploaded_file = None
     try:
-        if len(audio_bytes) > 15 * 1024 * 1024:
-            ext_map = {"audio/mp3": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/m4a": ".m4a"}
-            suffix = ext_map.get(mime_type, ".mp3")
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-                tmp.write(audio_bytes)
-                tmp.flush()
-                uploaded_file = client.files.upload(file=tmp.name, config={"mime_type": mime_type})
+        if file_size > 15 * 1024 * 1024:
+            if audio_path is not None:
+                uploaded_file = client.files.upload(
+                    file=str(audio_path), config={"mime_type": mime_type}
+                )
+            else:
+                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=True) as tmp:
+                    tmp.write(audio_bytes or b"")
+                    tmp.flush()
+                    uploaded_file = client.files.upload(
+                        file=tmp.name, config={"mime_type": mime_type}
+                    )
             audio_part: Dict[str, Any] = {
                 "type": "audio",
                 "uri": uploaded_file.uri,
                 "mime_type": uploaded_file.mime_type or mime_type,
             }
         else:
-            b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+            raw_bytes = audio_bytes if audio_bytes is not None else audio_path.read_bytes()  # type: ignore[union-attr]
+            b64_audio = base64.b64encode(raw_bytes).decode("utf-8")
             audio_part = {
                 "type": "audio",
                 "data": b64_audio,
@@ -272,31 +305,21 @@ def _run_gemini_audio_analysis(
     return json.loads(raw_text)
 
 
-@router.post("/api/ai/analyze-audio", response_model=AIExtractionOut)
-async def analyze_audio(
-    audio: UploadFile = File(...),
-    phone: Optional[str] = Form(default=None),
-    lead_id: Optional[int] = Form(default=None),
-    duration_seconds: Optional[int] = Form(default=None),
-    tz_offset_minutes: int = Form(default=330),
-    auto_save: bool = Form(default=False),
-    force_save: bool = Form(default=False),
-    mode: str = Form(default="recording"),
-    db: Session = Depends(get_db),
+def _process_audio_pipeline_from_file(
+    db: Session,
+    raw_path: Path,
+    workdir: Path,
+    original_filename: Optional[str],
+    content_type: Optional[str],
+    phone: Optional[str],
+    lead_id: Optional[int],
+    duration_seconds: Optional[int],
+    tz_offset_minutes: int,
+    auto_save: bool,
+    force_save: bool,
+    mode: str,
 ) -> AIExtractionOut:
-    """Analyze a call recording or voice note via Gemini AI and optionally auto-save to TiDB."""
     settings = get_settings()
-    audio_bytes = await audio.read()
-    if not audio_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
-
-    max_bytes = settings.max_audio_mb * 1024 * 1024
-    if len(audio_bytes) > max_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Audio file exceeds {settings.max_audio_mb} MB limit.",
-        )
-
     cleaned_phone = phone.strip() if phone and phone.strip() else None
     phone_norm = normalize_phone(cleaned_phone) if cleaned_phone else ""
 
@@ -313,14 +336,19 @@ async def analyze_audio(
             .order_by(Lead.updated_at.desc(), Lead.id.desc())
         ).first()
 
-    raw_mime_type = _resolve_mime(audio.filename, audio.content_type)
-    audio_bytes, mime_type, resolved_filename = _transcode_to_mp3_if_needed(
-        audio_bytes, audio.filename, raw_mime_type
+    raw_mime_type = _resolve_mime(original_filename, content_type)
+    final_path, mime_type, resolved_filename = _transcode_file_to_mp3_if_needed(
+        raw_path, workdir, original_filename, raw_mime_type
     )
+    final_size = final_path.stat().st_size
+
+    # Pass audio_bytes for small files (keeps existing unit test mocks working cleanly) and audio_path for large files
+    inline_bytes = final_path.read_bytes() if final_size <= 15 * 1024 * 1024 else None
 
     try:
         ai_data = _run_gemini_audio_analysis(
-            audio_bytes=audio_bytes,
+            audio_bytes=inline_bytes,
+            audio_path=None if inline_bytes is not None else final_path,
             mime_type=mime_type,
             tz_offset_minutes=tz_offset_minutes,
             mode=mode,
@@ -372,13 +400,17 @@ async def analyze_audio(
     try:
         should_store_row = is_business or force_save or not auto_save
         if should_store_row:
-            # TiDB MEDIUMBLOB holds up to 16 MB; skip raw blob if recording is huge (>15 MB) while keeping transcript
-            keep_audio = (not settings.auto_delete_audio) and (len(audio_bytes) <= 15_000_000)
+            keep_audio = (not settings.auto_delete_audio) and (final_size <= 15_000_000)
+            blob_bytes = (
+                (inline_bytes if inline_bytes is not None else final_path.read_bytes())
+                if keep_audio
+                else None
+            )
             recording_row = CallRecording(
                 filename=resolved_filename[:255],
                 mime_type=mime_type,
-                size_bytes=len(audio_bytes) if keep_audio else 0,
-                audio_data=audio_bytes if keep_audio else None,
+                size_bytes=len(blob_bytes) if blob_bytes is not None else 0,
+                audio_data=blob_bytes,
                 transcript=transcript,
                 created_at=utc_now(),
             )
@@ -462,6 +494,171 @@ async def analyze_audio(
         saved_lead=saved_lead_out,
         skipped_reason=None if (is_business or not auto_save or force_save) else "AI classified this as a non-business/personal call.",
     )
+
+
+def _run_background_job(
+    job_id: int,
+    raw_path: Path,
+    workdir: Path,
+    original_filename: Optional[str],
+    content_type: Optional[str],
+    phone: Optional[str],
+    lead_id: Optional[int],
+    duration_seconds: Optional[int],
+    tz_offset_minutes: int,
+    auto_save: bool,
+    force_save: bool,
+    mode: str,
+) -> None:
+    session_factory = get_session_factory()
+    try:
+        with session_factory() as db:
+            job = db.get(AIJob, job_id)
+            if job is None:
+                return
+            job.status = "processing"
+            job.updated_at = utc_now()
+            db.commit()
+
+            try:
+                result = _process_audio_pipeline_from_file(
+                    db=db,
+                    raw_path=raw_path,
+                    workdir=workdir,
+                    original_filename=original_filename,
+                    content_type=content_type,
+                    phone=phone,
+                    lead_id=lead_id,
+                    duration_seconds=duration_seconds,
+                    tz_offset_minutes=tz_offset_minutes,
+                    auto_save=auto_save,
+                    force_save=force_save,
+                    mode=mode,
+                )
+                job.status = "completed"
+                job.result_json = result.model_dump_json()
+                job.error_detail = None
+                job.updated_at = utc_now()
+                db.commit()
+            except HTTPException as exc:
+                db.rollback()
+                job = db.get(AIJob, job_id)
+                if job:
+                    job.status = "failed"
+                    job.error_detail = str(exc.detail)
+                    job.updated_at = utc_now()
+                    db.commit()
+            except Exception as exc:
+                db.rollback()
+                logger.exception("Background AI job %s failed.", job_id)
+                job = db.get(AIJob, job_id)
+                if job:
+                    job.status = "failed"
+                    job.error_detail = f"Processing failed ({type(exc).__name__})."
+                    job.updated_at = utc_now()
+                    db.commit()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+@router.post("/api/ai/jobs", response_model=AIJobCreateOut, status_code=status.HTTP_202_ACCEPTED)
+async def create_ai_job(
+    audio: UploadFile = File(...),
+    phone: Optional[str] = Form(default=None),
+    lead_id: Optional[int] = Form(default=None),
+    duration_seconds: Optional[int] = Form(default=None),
+    tz_offset_minutes: int = Form(default=330),
+    auto_save: bool = Form(default=False),
+    force_save: bool = Form(default=False),
+    mode: str = Form(default="recording"),
+    db: Session = Depends(get_db),
+) -> AIJobCreateOut:
+    """Upload audio to disk and process asynchronously to avoid HTTP timeouts on long calls."""
+    settings = get_settings()
+    max_bytes = settings.max_audio_mb * 1024 * 1024
+    workdir, raw_path, _ = await _stream_upload_to_workdir(audio, max_bytes)
+
+    now = utc_now()
+    job = AIJob(status="queued", created_at=now, updated_at=now)
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    worker = threading.Thread(
+        target=_run_background_job,
+        args=(
+            job.id,
+            raw_path,
+            workdir,
+            audio.filename,
+            audio.content_type,
+            phone,
+            lead_id,
+            duration_seconds,
+            tz_offset_minutes,
+            auto_save,
+            force_save,
+            mode,
+        ),
+        daemon=True,
+    )
+    worker.start()
+
+    return AIJobCreateOut(job_id=job.id, status="queued")
+
+
+@router.get("/api/ai/jobs/{job_id}", response_model=AIJobStatusOut)
+def get_ai_job_status(job_id: int, db: Session = Depends(get_db)) -> AIJobStatusOut:
+    """Poll status and extracted result for a background AI audio job."""
+    job = db.get(AIJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="AI job not found.")
+
+    parsed_result: Optional[AIExtractionOut] = None
+    if job.status == "completed" and job.result_json:
+        parsed_result = AIExtractionOut.model_validate_json(job.result_json)
+
+    return AIJobStatusOut(
+        job_id=job.id,
+        status=job.status,
+        error_detail=job.error_detail,
+        result=parsed_result,
+    )
+
+
+@router.post("/api/ai/analyze-audio", response_model=AIExtractionOut)
+async def analyze_audio(
+    audio: UploadFile = File(...),
+    phone: Optional[str] = Form(default=None),
+    lead_id: Optional[int] = Form(default=None),
+    duration_seconds: Optional[int] = Form(default=None),
+    tz_offset_minutes: int = Form(default=330),
+    auto_save: bool = Form(default=False),
+    force_save: bool = Form(default=False),
+    mode: str = Form(default="recording"),
+    db: Session = Depends(get_db),
+) -> AIExtractionOut:
+    """Synchronous audio analysis endpoint (streams to disk cleanly)."""
+    settings = get_settings()
+    max_bytes = settings.max_audio_mb * 1024 * 1024
+    workdir, raw_path, _ = await _stream_upload_to_workdir(audio, max_bytes)
+    try:
+        return _process_audio_pipeline_from_file(
+            db=db,
+            raw_path=raw_path,
+            workdir=workdir,
+            original_filename=audio.filename,
+            content_type=audio.content_type,
+            phone=phone,
+            lead_id=lead_id,
+            duration_seconds=duration_seconds,
+            tz_offset_minutes=tz_offset_minutes,
+            auto_save=auto_save,
+            force_save=force_save,
+            mode=mode,
+        )
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 @router.get("/api/recordings/stats")

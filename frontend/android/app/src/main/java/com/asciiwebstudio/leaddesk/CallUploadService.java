@@ -35,17 +35,7 @@ public class CallUploadService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         CallReceiver.ensureChannel(this);
-        NotificationCompat.Builder fgBuilder = new NotificationCompat.Builder(this, CallReceiver.CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("ASCII LeadDesk AI")
-                .setContentText("Analyzing call recording & saving lead...")
-                .setOngoing(true);
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(FG_ID, fgBuilder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(FG_ID, fgBuilder.build());
-        }
+        updateForeground("Uploading call recording...");
 
         if (intent == null) {
             stopSelf(startId);
@@ -60,7 +50,7 @@ public class CallUploadService extends Service {
 
         Executors.newSingleThreadExecutor().execute(() -> {
             try {
-                uploadAndAnalyze(phone, duration, filePath, leadId, resultNotifId);
+                uploadAndPollJob(phone, duration, filePath, leadId, resultNotifId);
             } finally {
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf(startId);
@@ -70,7 +60,21 @@ public class CallUploadService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void uploadAndAnalyze(String phone, int duration, String filePath, int leadId, int resultNotifId) {
+    private void updateForeground(String text) {
+        NotificationCompat.Builder fgBuilder = new NotificationCompat.Builder(this, CallReceiver.CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_upload)
+                .setContentTitle("ASCII LeadDesk AI")
+                .setContentText(text)
+                .setOngoing(true);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(FG_ID, fgBuilder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(FG_ID, fgBuilder.build());
+        }
+    }
+
+    private void uploadAndPollJob(String phone, int duration, String filePath, int leadId, int resultNotifId) {
         if (filePath == null || filePath.isEmpty()) {
             notifyResult(resultNotifId, "LeadDesk Upload Failed", "No recording file path found.");
             return;
@@ -83,9 +87,9 @@ public class CallUploadService extends Service {
 
         String boundary = "----LeadDeskBoundary" + System.currentTimeMillis();
         String baseUrl = CallStore.getBackendUrl(this);
-        String endpoint = baseUrl + "/api/ai/analyze-audio";
+        String createJobUrl = baseUrl + "/api/ai/jobs";
 
-        // Wake up Render free server if sleeping before uploading audio
+        // Wake Render free server cleanly before streaming upload
         try {
             HttpURLConnection wakeConn = (HttpURLConnection) new URL(baseUrl + "/health").openConnection();
             wakeConn.setRequestMethod("GET");
@@ -95,14 +99,17 @@ public class CallUploadService extends Service {
             wakeConn.disconnect();
         } catch (Exception ignored) {}
 
+        long jobId = -1;
         for (int attempt = 1; attempt <= 2; attempt++) {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(endpoint).openConnection();
+                conn = (HttpURLConnection) new URL(createJobUrl).openConnection();
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
+                // Stream upload directly in 64 KB chunks so large 100 MB recordings never OOM
+                conn.setChunkedStreamingMode(65_536);
                 conn.setConnectTimeout(45_000);
-                conn.setReadTimeout(180_000);
+                conn.setReadTimeout(120_000);
                 conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
 
                 int tzMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000;
@@ -120,7 +127,7 @@ public class CallUploadService extends Service {
                     out.write(("Content-Disposition: form-data; name=\"audio\"; filename=\"" + safeName + "\"\r\n").getBytes(StandardCharsets.UTF_8));
                     out.write("Content-Type: application/octet-stream\r\n\r\n".getBytes(StandardCharsets.UTF_8));
                     try (FileInputStream fis = new FileInputStream(file)) {
-                        byte[] buf = new byte[8192];
+                        byte[] buf = new byte[16_384];
                         int read;
                         while ((read = fis.read(buf)) != -1) {
                             out.write(buf, 0, read);
@@ -137,50 +144,115 @@ public class CallUploadService extends Service {
                     continue;
                 }
 
-                InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                StringBuilder sb = new StringBuilder();
-                if (stream != null) {
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = br.readLine()) != null) sb.append(line);
-                    }
-                }
-
+                String respText = readBody(conn, code >= 400);
                 if (code >= 200 && code < 300) {
-                    JSONObject json = new JSONObject(sb.toString());
-                    if (!json.optBoolean("is_business_call", true) && json.isNull("saved_lead")) {
-                        notifyResult(resultNotifId, "Skipped Personal Call", json.optString("skipped_reason", "Not a business call."));
-                    } else {
-                        String name = json.optString("business_name", phone);
-                        String summary = json.optString("summary", "Saved to ASCII LeadDesk.");
-                        notifyResult(resultNotifId, "Saved: " + name, summary);
-                    }
+                    JSONObject obj = new JSONObject(respText);
+                    jobId = obj.optLong("job_id", -1);
+                    break;
                 } else {
-                    String detail = "Server error (" + code + ")";
-                    try {
-                        JSONObject err = new JSONObject(sb.toString());
-                        if (err.has("detail")) detail = err.getString("detail");
-                    } catch (Exception ignored) {}
-                    notifyResult(resultNotifId, "LeadDesk AI Error", detail);
+                    notifyResult(resultNotifId, "LeadDesk AI Error", extractDetail(respText, "Upload error (" + code + ")"));
+                    return;
                 }
-                return;
             } catch (Exception e) {
                 if (attempt == 1) {
                     try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
                     continue;
                 }
                 notifyResult(resultNotifId, "LeadDesk Upload Failed", e.getMessage() != null ? e.getMessage() : "Network error");
+                return;
             } finally {
                 if (conn != null) conn.disconnect();
             }
         }
+
+        if (jobId <= 0) {
+            notifyResult(resultNotifId, "LeadDesk AI Error", "Could not start background AI job.");
+            return;
+        }
+
+        updateForeground("AI analyzing call recording...");
+
+        // Poll GET /api/ai/jobs/{jobId} every 3 seconds (up to 15 minutes for long calls)
+        String pollUrl = baseUrl + "/api/ai/jobs/" + jobId;
+        for (int i = 0; i < 300; i++) {
+            try {
+                Thread.sleep(3000L);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+
+            HttpURLConnection pollConn = null;
+            try {
+                pollConn = (HttpURLConnection) new URL(pollUrl).openConnection();
+                pollConn.setRequestMethod("GET");
+                pollConn.setConnectTimeout(15_000);
+                pollConn.setReadTimeout(15_000);
+                int code = pollConn.getResponseCode();
+                if (code >= 500) {
+                    continue; // Retry transient proxy errors
+                }
+                String body = readBody(pollConn, code >= 400);
+                if (code >= 400) {
+                    notifyResult(resultNotifId, "LeadDesk AI Error", extractDetail(body, "Job check failed (" + code + ")"));
+                    return;
+                }
+                JSONObject job = new JSONObject(body);
+                String status = job.optString("status", "");
+                if ("completed".equals(status)) {
+                    JSONObject result = job.optJSONObject("result");
+                    if (result != null) {
+                        if (!result.optBoolean("is_business_call", true) && result.isNull("saved_lead")) {
+                            notifyResult(resultNotifId, "Skipped Personal Call", result.optString("skipped_reason", "Not a business call."));
+                        } else {
+                            String name = result.optString("business_name", phone);
+                            String summary = result.optString("summary", "Saved to ASCII LeadDesk.");
+                            notifyResult(resultNotifId, "Saved: " + name, summary);
+                        }
+                    } else {
+                        notifyResult(resultNotifId, "Saved to ASCII LeadDesk", "Call recording processed.");
+                    }
+                    return;
+                } else if ("failed".equals(status)) {
+                    notifyResult(resultNotifId, "LeadDesk AI Error", job.optString("error_detail", "AI processing failed."));
+                    return;
+                }
+            } catch (Exception ignored) {
+                // Network hiccup — keep polling until completed
+            } finally {
+                if (pollConn != null) pollConn.disconnect();
+            }
+        }
+
+        notifyResult(resultNotifId, "LeadDesk AI Timeout", "Processing took too long; check LeadDesk app shortly.");
+    }
+
+    private static String readBody(HttpURLConnection conn, boolean isError) {
+        try (InputStream stream = isError ? conn.getErrorStream() : conn.getInputStream()) {
+            if (stream == null) return "";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String extractDetail(String body, String fallback) {
+        try {
+            JSONObject err = new JSONObject(body);
+            if (err.has("detail")) return err.getString("detail");
+        } catch (Exception ignored) {}
+        return fallback;
     }
 
     private static void writeFormField(DataOutputStream out, String boundary, String name, String value) throws Exception {
-        out.writeBytes("--" + boundary + "\r\n");
-        out.writeBytes("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n");
+        out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         out.write(value.getBytes(StandardCharsets.UTF_8));
-        out.writeBytes("\r\n");
+        out.write("\r\n".getBytes(StandardCharsets.UTF_8));
     }
 
     private void notifyResult(int id, String title, String text) {

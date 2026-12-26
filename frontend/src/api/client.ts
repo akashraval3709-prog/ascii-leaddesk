@@ -619,6 +619,7 @@ export async function analyzeAudioWithAI(params: {
   durationSeconds?: number | null;
   mode?: "recording" | "voice_note";
   autoSave?: boolean;
+  onProgress?: (statusText: string) => void;
 }): Promise<AIExtractionResult> {
   const form = new FormData();
   form.append("audio", params.audio, params.filename);
@@ -627,27 +628,59 @@ export async function analyzeAudioWithAI(params: {
   if (params.durationSeconds) form.append("duration_seconds", String(params.durationSeconds));
   form.append("mode", params.mode || "recording");
   form.append("auto_save", params.autoSave ? "true" : "false");
-  // Minutes ahead of UTC (e.g. +330 for IST)
   form.append("tz_offset_minutes", String(-new Date().getTimezoneOffset()));
 
-  const response = await fetch(`${API_BASE_URL}/api/ai/analyze-audio`, {
+  params.onProgress?.("Uploading audio...");
+  const startResp = await fetch(`${API_BASE_URL}/api/ai/jobs`, {
     method: "POST",
     body: form,
   });
 
-  let data: Record<string, unknown> | null = null;
+  let startData: Record<string, unknown> | null = null;
   try {
-    data = (await response.json()) as Record<string, unknown>;
+    startData = (await startResp.json()) as Record<string, unknown>;
   } catch {
-    data = null;
+    startData = null;
   }
 
-  if (!response.ok) {
-    const detail = data && data.detail ? String(data.detail) : `AI request failed (${response.status})`;
+  if (!startResp.ok) {
+    const detail =
+      startData && startData.detail
+        ? String(startData.detail)
+        : `AI upload failed (${startResp.status})`;
     throw new Error(detail);
   }
 
-  return data as unknown as AIExtractionResult;
+  const jobId = Number(startData?.job_id);
+  if (!jobId) {
+    throw new Error("Invalid AI job response.");
+  }
+
+  params.onProgress?.("AI analyzing recording...");
+  const maxAttempts = 360; // up to 15 minutes (360 * 2.5s)
+  for (let i = 0; i < maxAttempts; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const pollResp = await fetch(`${API_BASE_URL}/api/ai/jobs/${jobId}`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!pollResp.ok) {
+      if (pollResp.status >= 500) continue; // tolerate transient gateway blips while Render wakes
+      throw new Error(`Failed checking AI job (${pollResp.status})`);
+    }
+    const job = (await pollResp.json()) as {
+      status: string;
+      error_detail?: string | null;
+      result?: AIExtractionResult | null;
+    };
+    if (job.status === "completed" && job.result) {
+      return job.result;
+    }
+    if (job.status === "failed") {
+      throw new Error(job.error_detail || "AI audio analysis failed.");
+    }
+  }
+
+  throw new Error("AI processing timed out. Please try again.");
 }
 
 export async function fetchRecordingStats(): Promise<RecordingStats> {
