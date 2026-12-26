@@ -81,6 +81,7 @@ export function AppSetupView({
   const [diagText, setDiagText] = useState<string | null>(null);
   const [localVersion, setLocalVersion] = useState<{ versionCode: number; versionName: string } | null>(null);
   const [updatingApk, setUpdatingApk] = useState(false);
+  const [demoPercent, setDemoPercent] = useState<number | null>(null);
 
   useEffect(() => {
     loadIgnoreAndStats();
@@ -348,6 +349,9 @@ export function AppSetupView({
         <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div>
+              <div className="mb-1 inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                <span>Live Web UI · Auto-Synced</span>
+              </div>
               <h3 className="text-sm font-semibold text-slate-900">
                 Android Call Recording Sync (Oppo / Samsung / OnePlus)
               </h3>
@@ -489,7 +493,45 @@ export function AppSetupView({
                   : `Check APK Update (v${localVersion?.versionName ?? "1.0"})`}
               </span>
             </button>
+            <button
+              type="button"
+              disabled={demoPercent !== null}
+              onClick={() => {
+                setDemoPercent(2);
+                let pct = 2;
+                const timer = window.setInterval(() => {
+                  pct += 14;
+                  if (pct >= 100) {
+                    setDemoPercent(100);
+                    window.clearInterval(timer);
+                    window.setTimeout(() => setDemoPercent(null), 1500);
+                  } else {
+                    setDemoPercent(pct);
+                  }
+                }, 180);
+              }}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 cursor-pointer"
+            >
+              <span>{demoPercent !== null ? `Testing ${demoPercent}%...` : "Test Green % Bar"}</span>
+            </button>
           </div>
+
+          {demoPercent !== null && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span className="text-emerald-900">
+                  {demoPercent >= 100 ? "Install Ready (UI Test)" : "Downloading update..."}
+                </span>
+                <span className="text-emerald-700 tabular-nums">{demoPercent}%</span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-emerald-100">
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-150 ease-out"
+                  style={{ width: `${demoPercent}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {diagText && (
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-700 break-all">

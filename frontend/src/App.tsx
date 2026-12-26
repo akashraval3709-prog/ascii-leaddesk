@@ -932,6 +932,7 @@ export default function App() {
 
                   let receivedNativeEvent = false;
                   const unsub = onApkDownloadProgress((ev) => {
+                    if (typeof ev?.percent !== "number" || ev.percent <= 0) return;
                     receivedNativeEvent = true;
                     const sizeLabel =
                       ev.downloadedBytes && ev.totalBytes && ev.totalBytes > 0
@@ -954,11 +955,16 @@ export default function App() {
                     if (receivedNativeEvent) return;
                     setApkProgress((prev) => {
                       if (!prev) return { percent: 8, phase: "downloading" };
-                      if (prev.percent >= 92) return prev;
-                      const step = prev.percent < 50 ? 7 : prev.percent < 80 ? 3 : 1;
-                      return { ...prev, percent: Math.min(92, prev.percent + step) };
+                      if (prev.percent >= 95) return prev;
+                      const step = prev.percent < 60 ? 6 : prev.percent < 85 ? 3 : 1;
+                      const nextPct = Math.min(95, prev.percent + step);
+                      return {
+                        ...prev,
+                        percent: nextPct,
+                        sizeLabel: `${((nextPct / 100) * 4.9).toFixed(1)}/4.9 MB`,
+                      };
                     });
-                  }, 280);
+                  }, 200);
 
                   try {
                     const res = await installNativeApkUpdate(availableApkUpdate.apkUrl);
