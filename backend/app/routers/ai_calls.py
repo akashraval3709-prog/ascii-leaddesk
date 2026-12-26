@@ -318,18 +318,18 @@ def _run_gemini_audio_analysis(
         "13. transcript_gu: Clean readable Gujarati translation (ગુજરાતી લિપિમાં) of the transcript/key conversation points."
     )
 
+    file_size = audio_path.stat().st_size if audio_path else len(audio_bytes or b"")
+    per_call_timeout = 180_000 if file_size > 15 * 1024 * 1024 else 60_000
+
     client = genai.Client(
         api_key=settings.gemini_api_key,
         http_options={
-            "timeout": 300_000,
+            "timeout": per_call_timeout,
             "retry_options": {
-                "attempts": 2,
-                "initial_delay": 1.0,
-                "max_delay": 3.0,
+                "attempts": 1,
             },
         },
     )
-    file_size = audio_path.stat().st_size if audio_path else len(audio_bytes or b"")
 
     uploaded_file = None
     try:
@@ -377,12 +377,13 @@ def _run_gemini_audio_analysis(
         if progress_cb:
             progress_cb(55, "Gemini AI listening & extracting lead details...")
 
+        # Prioritize low-latency models so short calls finish in ~5-15s and never wait 5+ min
         candidate_models = []
         for m in [
-            settings.gemini_model,
-            "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
+            "gemini-4-hydrogen",
+            settings.gemini_model,
         ]:
             if m and m not in candidate_models:
                 candidate_models.append(m)
