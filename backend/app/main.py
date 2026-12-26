@@ -5,14 +5,16 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
-from app.database import Base, get_engine
+from app.database import Base, get_engine, get_session_factory
+from app.models import AIJob
 from app.routers.ai_calls import router as ai_calls_router
 from app.routers.ignore_list import router as ignore_list_router
 from app.routers.leads import router as leads_router
+from app.utils import utc_now
 
 logger = logging.getLogger("ascii_leaddesk")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -25,6 +27,17 @@ async def lifespan(_app: FastAPI):
         try:
             engine = get_engine()
             Base.metadata.create_all(bind=engine)
+            with get_session_factory()() as db:
+                db.execute(
+                    update(AIJob)
+                    .where(AIJob.status.in_(["queued", "processing"]))
+                    .values(
+                        status="failed",
+                        error_detail="Server restarted while processing; please retry.",
+                        updated_at=utc_now(),
+                    )
+                )
+                db.commit()
             logger.info("Database schema verified.")
         except Exception:
             logger.exception("Database schema initialization failed during startup.")

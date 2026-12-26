@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
@@ -248,7 +249,17 @@ def _run_gemini_audio_analysis(
         "10. transcript: Clean readable transcript or key bullet summary of what was spoken."
     )
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options={
+            "timeout": 180_000,
+            "retry_options": {
+                "attempts": 2,
+                "initial_delay": 1.0,
+                "max_delay": 3.0,
+            },
+        },
+    )
     file_size = audio_path.stat().st_size if audio_path else len(audio_bytes or b"")
 
     uploaded_file = None
@@ -265,6 +276,17 @@ def _run_gemini_audio_analysis(
                     uploaded_file = client.files.upload(
                         file=tmp.name, config={"mime_type": mime_type}
                     )
+            # Wait briefly if Files API needs a moment to mark huge files ACTIVE
+            for _ in range(30):
+                state_obj = getattr(uploaded_file, "state", None)
+                state_name = getattr(state_obj, "name", None) or str(state_obj or "")
+                if not state_name or state_name.upper() == "ACTIVE":
+                    break
+                if state_name.upper() == "FAILED":
+                    raise RuntimeError("Gemini Files API failed to process uploaded audio.")
+                time.sleep(2)
+                if getattr(uploaded_file, "name", None):
+                    uploaded_file = client.files.get(name=uploaded_file.name)
             audio_part: Dict[str, Any] = {
                 "type": "audio",
                 "uri": uploaded_file.uri,
@@ -279,19 +301,53 @@ def _run_gemini_audio_analysis(
                 "mime_type": mime_type,
             }
 
-        interaction = client.interactions.create(
-            model=settings.gemini_model,
-            input=[
-                {"type": "text", "text": prompt},
-                audio_part,
-            ],
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": _AI_SCHEMA,
-            },
-            store=False,
-        )
+        candidate_models = []
+        for m in [
+            settings.gemini_model,
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+        ]:
+            if m and m not in candidate_models:
+                candidate_models.append(m)
+
+        interaction = None
+        last_exc: Optional[Exception] = None
+        for idx, model_name in enumerate(candidate_models):
+            try:
+                interaction = client.interactions.create(
+                    model=model_name,
+                    input=[
+                        {"type": "text", "text": prompt},
+                        audio_part,
+                    ],
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": _AI_SCHEMA,
+                    },
+                    store=False,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_msg = str(exc).lower()
+                is_transient = any(
+                    tok in err_msg
+                    for tok in ("503", "429", "500", "502", "504", "404", "unavailable", "resource_exhausted", "overloaded", "timeout")
+                )
+                if idx < len(candidate_models) - 1 and is_transient:
+                    logger.warning(
+                        "Gemini model %s failed (%s); falling back to %s.",
+                        model_name,
+                        type(exc).__name__,
+                        candidate_models[idx + 1],
+                    )
+                    continue
+                raise
+
+        if interaction is None and last_exc is not None:
+            raise last_exc
     finally:
         if uploaded_file is not None and getattr(uploaded_file, "name", None):
             try:
@@ -359,9 +415,11 @@ def _process_audio_pipeline_from_file(
         raise
     except Exception as exc:
         logger.exception("Gemini audio analysis failed.")
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        reason = f"{type(exc).__name__} {status_code}".strip() if status_code else type(exc).__name__
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI audio processing failed: {type(exc).__name__}",
+            detail=f"AI audio processing failed ({reason}). Please try again.",
         )
 
     def _s(val: Any) -> str:
@@ -614,6 +672,14 @@ def get_ai_job_status(job_id: int, db: Session = Depends(get_db)) -> AIJobStatus
     if job is None:
         raise HTTPException(status_code=404, detail="AI job not found.")
 
+    if job.status in {"queued", "processing"}:
+        age = utc_now() - ensure_utc(job.updated_at or job.created_at)
+        if age > timedelta(minutes=20):
+            job.status = "failed"
+            job.error_detail = "Job timed out on server. Please retry."
+            job.updated_at = utc_now()
+            db.commit()
+
     parsed_result: Optional[AIExtractionOut] = None
     if job.status == "completed" and job.result_json:
         parsed_result = AIExtractionOut.model_validate_json(job.result_json)
@@ -638,12 +704,13 @@ async def analyze_audio(
     mode: str = Form(default="recording"),
     db: Session = Depends(get_db),
 ) -> AIExtractionOut:
-    """Synchronous audio analysis endpoint (streams to disk cleanly)."""
+    """Synchronous audio analysis endpoint (streams to disk cleanly and offloads blocking work)."""
     settings = get_settings()
     max_bytes = settings.max_audio_mb * 1024 * 1024
     workdir, raw_path, _ = await _stream_upload_to_workdir(audio, max_bytes)
     try:
-        return _process_audio_pipeline_from_file(
+        return await run_in_threadpool(
+            _process_audio_pipeline_from_file,
             db=db,
             raw_path=raw_path,
             workdir=workdir,
