@@ -13,8 +13,10 @@ import {
   createLead,
   deleteLead,
   fetchIgnoreList,
+  fetchLatestAppVersion,
   fetchLeads,
   getPendingCount,
+  LatestAppVersionInfo,
   loadCachedLeads,
   logLeadCall,
   syncPendingMutations,
@@ -33,8 +35,10 @@ import { StatusFilterValue, StatusPills } from "./components/StatusPills";
 import { TopBar } from "./components/TopBar";
 import {
   consumePendingVoicePrompt,
+  getNativeAppVersion,
   getNativeWatcherStatus,
   importAndroidContacts,
+  installNativeApkUpdate,
   isAndroidNativeApp,
   setNativeBackendUrl,
   syncClientsToAndroid,
@@ -74,6 +78,9 @@ export default function App() {
   const [notificationsEnabled, setNotificationsEnabled] = useState(getNotificationsEnabled());
   const [toast, setToast] = useState<string | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [availableApkUpdate, setAvailableApkUpdate] = useState<LatestAppVersionInfo | null>(null);
+  const [apkUpdateStatus, setApkUpdateStatus] = useState<string | null>(null);
+  const [apkUpdating, setApkUpdating] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -151,6 +158,19 @@ export default function App() {
         setAiTargetLead(found);
         setAiInitialPhone(pendingVoice.phone || null);
         setAiModalOpen(true);
+      }
+
+      // Check for newer native Android APK update
+      try {
+        const [localVer, latestVer] = await Promise.all([
+          getNativeAppVersion(),
+          fetchLatestAppVersion(),
+        ]);
+        if (localVer && latestVer && latestVer.versionCode > localVer.versionCode) {
+          setAvailableApkUpdate(latestVer);
+        }
+      } catch {
+        // Ignore update check failure when offline
       }
     })();
   }, []);
@@ -788,6 +808,67 @@ export default function App() {
         onClose={() => setAiModalOpen(false)}
         onSaveExtracted={handleSaveAiExtracted}
       />
+
+      {/* In-App Android APK Update Popup */}
+      {availableApkUpdate && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px]" />
+          <div className="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-3">
+            <div className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
+              Update Ready · v{availableApkUpdate.versionName}
+            </div>
+            <h3 className="text-base font-semibold text-slate-900">
+              New ASCII LeadDesk Update Available
+            </h3>
+            <p className="text-xs leading-relaxed text-slate-600">
+              {availableApkUpdate.notes ||
+                "Includes improved call-recording detection and stability fixes. Install directly without deleting your app."}
+            </p>
+            {apkUpdateStatus && (
+              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                {apkUpdateStatus}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setAvailableApkUpdate(null)}
+                className="h-10 rounded-lg border border-slate-300 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                disabled={apkUpdating}
+                onClick={async () => {
+                  setApkUpdating(true);
+                  setApkUpdateStatus("Downloading update...");
+                  try {
+                    const res = await installNativeApkUpdate(availableApkUpdate.apkUrl);
+                    if (res?.needsInstallPermission) {
+                      setApkUpdateStatus(
+                        "Enable 'Allow from this source' in Android Settings, then tap Update Now again."
+                      );
+                    } else {
+                      setApkUpdateStatus(null);
+                      setAvailableApkUpdate(null);
+                    }
+                  } catch (err) {
+                    setApkUpdateStatus(
+                      err instanceof Error ? err.message : "Failed to download update."
+                    );
+                  } finally {
+                    setApkUpdating(false);
+                  }
+                }}
+                className="h-10 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {apkUpdating ? "Downloading..." : "Update Now"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

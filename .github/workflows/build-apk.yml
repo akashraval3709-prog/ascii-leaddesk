@@ -30,6 +30,12 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
+      - name: Cache persistent Android debug keystore for in-place updates
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
       - name: Accept Android SDK licenses
         run: |
           if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
@@ -54,12 +60,26 @@ jobs:
         working-directory: frontend/android
         run: chmod +x gradlew
 
-      - name: Build Debug APK
+      - name: Build Debug APK with auto-incremented version
         working-directory: frontend/android
+        env:
+          ANDROID_VERSION_CODE: ${{ 100 + github.run_number }}
+          ANDROID_VERSION_NAME: "1.0.${{ github.run_number }}"
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Prepare APK artifact
-        run: cp frontend/android/app/build/outputs/apk/debug/app-debug.apk ascii-leaddesk.apk
+      - name: Prepare APK and version.json
+        run: |
+          cp frontend/android/app/build/outputs/apk/debug/app-debug.apk ascii-leaddesk.apk
+          VC=$((100 + ${{ github.run_number }}))
+          VN="1.0.${{ github.run_number }}"
+          cat <<EOF > version.json
+          {
+            "versionCode": $VC,
+            "versionName": "$VN",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/ascii-leaddesk.apk",
+            "notes": "Updated Android Call Sync & In-App Updater (v$VN)"
+          }
+          EOF
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -75,6 +95,8 @@ jobs:
           body: |
             Installable Android APK for ASCII LeadDesk (Oppo F15 / Samsung / OnePlus).
             This APK loads the live web UI from https://ascii-leaddesk.pages.dev automatically so UI updates arrive without reinstalling.
-          files: ascii-leaddesk.apk
+          files: |
+            ascii-leaddesk.apk
+            version.json
           prerelease: false
           make_latest: true

@@ -3,6 +3,8 @@ import json
 import logging
 import subprocess
 import tempfile
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -46,9 +48,14 @@ def _transcode_to_mp3_if_needed(
     filename: Optional[str],
     mime_type: str,
 ) -> Tuple[bytes, str, str]:
-    """Convert .awb/.amr/.3gp (Oppo/Android dialer formats) into .mp3 for Gemini & browser playback."""
+    """Convert .awb/.amr/.3gp or large audio (>10MB) into compact 24kbps mono MP3 for Gemini & playback."""
     ext = Path(filename or "").suffix.lower()
-    if ext not in _TRANSCODE_EXTS and mime_type not in _TRANSCODE_MIMES:
+    needs_transcode = (
+        ext in _TRANSCODE_EXTS
+        or mime_type in _TRANSCODE_MIMES
+        or len(audio_bytes) > 10 * 1024 * 1024
+    )
+    if not needs_transcode:
         return audio_bytes, mime_type, filename or "recording.m4a"
 
     try:
@@ -57,7 +64,8 @@ def _transcode_to_mp3_if_needed(
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         logger.warning("imageio-ffmpeg unavailable; falling back to raw audio.")
-        return audio_bytes, "audio/aac", filename or "recording.aac"
+        fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
+        return audio_bytes, fallback_mime, filename or "recording.aac"
 
     in_suffix = ext if ext else ".awb"
     try:
@@ -76,11 +84,11 @@ def _transcode_to_mp3_if_needed(
                     "-ar",
                     "16000",
                     "-b:a",
-                    "32k",
+                    "24k",
                     str(out_path),
                 ],
                 capture_output=True,
-                timeout=30,
+                timeout=120,
             )
             if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
                 mp3_bytes = out_path.read_bytes()
@@ -88,10 +96,12 @@ def _transcode_to_mp3_if_needed(
                 return mp3_bytes, "audio/mp3", new_name
 
             logger.warning("ffmpeg transcode failed: %s", proc.stderr.decode(errors="ignore")[:300])
-            return audio_bytes, "audio/aac", filename or "recording.aac"
+            fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
+            return audio_bytes, fallback_mime, filename or "recording.aac"
     except Exception:
         logger.exception("Unexpected error during ffmpeg audio transcode.")
-        return audio_bytes, "audio/aac", filename or "recording.aac"
+        fallback_mime = mime_type if mime_type not in _TRANSCODE_MIMES else "audio/aac"
+        return audio_bytes, fallback_mime, filename or "recording.aac"
 
 _MIME_NORMALIZE = {
     "audio/mp4": "audio/m4a",
@@ -212,25 +222,49 @@ def _run_gemini_audio_analysis(
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)
-    b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
 
-    interaction = client.interactions.create(
-        model=settings.gemini_model,
-        input=[
-            {"type": "text", "text": prompt},
-            {
+    # Use Gemini Files API for large recordings (>15 MB), inline base64 for smaller files
+    uploaded_file = None
+    try:
+        if len(audio_bytes) > 15 * 1024 * 1024:
+            ext_map = {"audio/mp3": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/m4a": ".m4a"}
+            suffix = ext_map.get(mime_type, ".mp3")
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+                tmp.write(audio_bytes)
+                tmp.flush()
+                uploaded_file = client.files.upload(file=tmp.name, config={"mime_type": mime_type})
+            audio_part: Dict[str, Any] = {
+                "type": "audio",
+                "uri": uploaded_file.uri,
+                "mime_type": uploaded_file.mime_type or mime_type,
+            }
+        else:
+            b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+            audio_part = {
                 "type": "audio",
                 "data": b64_audio,
                 "mime_type": mime_type,
+            }
+
+        interaction = client.interactions.create(
+            model=settings.gemini_model,
+            input=[
+                {"type": "text", "text": prompt},
+                audio_part,
+            ],
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _AI_SCHEMA,
             },
-        ],
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": _AI_SCHEMA,
-        },
-        store=False,
-    )
+            store=False,
+        )
+    finally:
+        if uploaded_file is not None and getattr(uploaded_file, "name", None):
+            try:
+                client.files.delete(name=uploaded_file.name)
+            except Exception:
+                pass
 
     raw_text = (interaction.output_text or "").strip()
     if not raw_text:
@@ -350,7 +384,8 @@ async def analyze_audio(
     try:
         should_store_row = is_business or force_save or not auto_save
         if should_store_row:
-            keep_audio = not settings.auto_delete_audio
+            # TiDB MEDIUMBLOB holds up to 16 MB; skip raw blob if recording is huge (>15 MB) while keeping transcript
+            keep_audio = (not settings.auto_delete_audio) and (len(audio_bytes) <= 15_000_000)
             recording_row = CallRecording(
                 filename=resolved_filename[:255],
                 mime_type=mime_type,
@@ -494,3 +529,37 @@ def delete_recording_audio(recording_id: int, db: Session = Depends(get_db)) -> 
     rec.size_bytes = 0
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+_APP_VERSION_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+@router.get("/api/app-version")
+def get_latest_app_version() -> dict:
+    """Return latest Android APK release metadata (cached 60s from GitHub Releases)."""
+    now = time.time()
+    cached = _APP_VERSION_CACHE.get("data")
+    if cached is not None and (now - float(_APP_VERSION_CACHE.get("ts", 0.0))) < 60.0:
+        return cached
+
+    settings = get_settings()
+    repo = settings.github_repo
+    fallback = {
+        "versionCode": 1,
+        "versionName": "1.0.0",
+        "apkUrl": f"https://github.com/{repo}/releases/download/latest/ascii-leaddesk.apk",
+        "notes": "",
+    }
+    url = f"https://github.com/{repo}/releases/download/latest/version.json"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ASCII-LeadDesk-API"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and "versionCode" in data:
+                _APP_VERSION_CACHE["ts"] = now
+                _APP_VERSION_CACHE["data"] = data
+                return data
+    except Exception:
+        pass
+
+    return fallback

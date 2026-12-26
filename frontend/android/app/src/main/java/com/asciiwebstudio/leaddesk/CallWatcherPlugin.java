@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
@@ -15,6 +16,7 @@ import android.provider.Settings;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -29,10 +31,15 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executors;
 
 @CapacitorPlugin(
         name = "CallWatcher",
@@ -335,5 +342,101 @@ public class CallWatcherPlugin extends Plugin {
             nm.notify(7771, b.build());
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void getAppVersion(PluginCall call) {
+        JSObject out = new JSObject();
+        try {
+            PackageInfo info = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
+            long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? info.getLongVersionCode() : info.versionCode;
+            out.put("versionCode", code);
+            out.put("versionName", info.versionName != null ? info.versionName : "1.0");
+        } catch (Exception e) {
+            out.put("versionCode", 1);
+            out.put("versionName", "1.0");
+        }
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(PluginCall call) {
+        String apkUrl = call.getString("url", "");
+        if (apkUrl == null || apkUrl.trim().isEmpty()) {
+            call.reject("Missing APK URL");
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !getContext().getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                permIntent.setData(Uri.parse("package:" + getContext().getPackageName()));
+                if (getActivity() != null) {
+                    getActivity().startActivity(permIntent);
+                }
+            } catch (Exception ignored) {}
+            JSObject res = new JSObject();
+            res.put("needsInstallPermission", true);
+            call.resolve(res);
+            return;
+        }
+
+        Executors.newSingleThreadExecutor().execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String currentUrl = apkUrl.trim();
+                for (int redirects = 0; redirects < 5; redirects++) {
+                    conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(30_000);
+                    conn.setReadTimeout(120_000);
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_TEMP
+                            || code == HttpURLConnection.HTTP_MOVED_PERM
+                            || code == 307
+                            || code == 308) {
+                        String next = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (next == null || next.isEmpty()) break;
+                        currentUrl = next;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null || conn.getResponseCode() >= 400) {
+                    call.reject("Download failed (" + (conn != null ? conn.getResponseCode() : 0) + ")");
+                    return;
+                }
+
+                File outFile = new File(getContext().getCacheDir(), "ascii-leaddesk-update.apk");
+                try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[16384];
+                    int read;
+                    while ((read = is.read(buf)) != -1) {
+                        fos.write(buf, 0, read);
+                    }
+                }
+
+                Uri contentUri = FileProvider.getUriForFile(
+                        getContext(),
+                        getContext().getPackageName() + ".fileprovider",
+                        outFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(installIntent);
+
+                JSObject res = new JSObject();
+                res.put("started", true);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject("Update download failed: " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
     }
 }

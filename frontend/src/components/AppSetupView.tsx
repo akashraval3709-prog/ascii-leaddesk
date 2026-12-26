@@ -24,8 +24,10 @@ import {
 } from "../api/client";
 import {
   diagnoseNativeLastCall,
+  getNativeAppVersion,
   getNativeWatcherStatus,
   importAndroidContacts,
+  installNativeApkUpdate,
   isAndroidNativeApp,
   NativeCallWatcherStatus,
   openNativeAllFilesSettings,
@@ -35,6 +37,7 @@ import {
   setNativeRecordingFolder,
   syncIgnoreListToAndroid,
 } from "../native/callWatcher";
+import { fetchLatestAppVersion } from "../api/client";
 import { IgnoredNumber, RecordingStats } from "../types";
 
 const APK_DOWNLOAD_URL =
@@ -69,6 +72,8 @@ export function AppSetupView({
   const [customFolder, setCustomFolder] = useState("");
   const [importingContacts, setImportingContacts] = useState(false);
   const [diagText, setDiagText] = useState<string | null>(null);
+  const [localVersion, setLocalVersion] = useState<{ versionCode: number; versionName: string } | null>(null);
+  const [updatingApk, setUpdatingApk] = useState(false);
 
   useEffect(() => {
     loadIgnoreAndStats();
@@ -104,7 +109,8 @@ export function AppSetupView({
 
   async function refreshNative() {
     await setNativeBackendUrl(API_BASE_URL);
-    const st = await getNativeWatcherStatus();
+    const [st, ver] = await Promise.all([getNativeWatcherStatus(), getNativeAppVersion()]);
+    if (ver) setLocalVersion(ver);
     if (st) {
       setNativeStatus(st);
       if (st.recordingFolderPath) setCustomFolder(st.recordingFolderPath);
@@ -426,6 +432,39 @@ export function AppSetupView({
               className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <span>Test Alert &amp; Check Last Call</span>
+            </button>
+            <button
+              type="button"
+              disabled={updatingApk}
+              onClick={async () => {
+                setUpdatingApk(true);
+                setDiagText(null);
+                try {
+                  const latest = await fetchLatestAppVersion();
+                  const curCode = localVersion?.versionCode ?? 1;
+                  if (latest.versionCode <= curCode) {
+                    setDiagText(`You are on the latest APK (v${localVersion?.versionName ?? "1.0"}).`);
+                  } else {
+                    const res = await installNativeApkUpdate(latest.apkUrl);
+                    if (res?.needsInstallPermission) {
+                      setDiagText("Allow 'Install unknown apps' in Settings, then tap Check App Update again.");
+                    } else {
+                      setDiagText(`Downloading update v${latest.versionName}...`);
+                    }
+                  }
+                } catch (err) {
+                  setDiagText(err instanceof Error ? err.message : "Update check failed.");
+                } finally {
+                  setUpdatingApk(false);
+                }
+              }}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <span>
+                {updatingApk
+                  ? "Checking Update..."
+                  : `Check APK Update (v${localVersion?.versionName ?? "1.0"})`}
+              </span>
             </button>
           </div>
 

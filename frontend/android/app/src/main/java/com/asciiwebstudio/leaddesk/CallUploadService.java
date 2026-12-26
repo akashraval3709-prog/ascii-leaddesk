@@ -102,7 +102,7 @@ public class CallUploadService extends Service {
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setConnectTimeout(45_000);
-                conn.setReadTimeout(90_000);
+                conn.setReadTimeout(180_000);
                 conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
 
                 int tzMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000;

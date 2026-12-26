@@ -38,6 +38,11 @@ interface CallWatcherPlugin {
     error?: string;
   }>;
   sendTestNotification: () => Promise<void>;
+  getAppVersion: () => Promise<{ versionCode: number; versionName: string }>;
+  downloadAndInstallApk: (opts: { url: string }) => Promise<{
+    started?: boolean;
+    needsInstallPermission?: boolean;
+  }>;
 }
 
 declare global {
@@ -164,4 +169,22 @@ export async function sendNativeTestNotification(): Promise<void> {
   const plugin = getCallWatcherPlugin();
   if (!plugin) return;
   await plugin.sendTestNotification();
+}
+
+export async function getNativeAppVersion(): Promise<{ versionCode: number; versionName: string } | null> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin) return null;
+  try {
+    return await plugin.getAppVersion();
+  } catch {
+    return null;
+  }
+}
+
+export async function installNativeApkUpdate(
+  url: string
+): Promise<{ started?: boolean; needsInstallPermission?: boolean } | null> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin) return null;
+  return await plugin.downloadAndInstallApk({ url });
 }

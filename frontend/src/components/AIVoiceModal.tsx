@@ -381,7 +381,7 @@ export function AIVoiceModal({
                 {audioBlob ? audioFilename : "Select call recording (.awb, .m4a, .mp3, .aac, .ogg, .wav)"}
               </span>
               <span className="mt-0.5 text-[11px] text-slate-500">
-                From Oppo / Samsung / OnePlus Recordings folder (max 15 MB)
+                From Oppo / Samsung / OnePlus Recordings folder (max 100 MB, any call length)
               </span>
               <input
                 type="file"

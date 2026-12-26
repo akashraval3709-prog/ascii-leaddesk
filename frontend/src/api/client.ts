@@ -570,3 +570,14 @@ export async function deleteRecordingAudio(recordingId: number): Promise<void> {
 export async function purgeAllRecordings(): Promise<{ purged: number }> {
   return requestJson<{ purged: number }>("/api/recordings", { method: "DELETE" });
 }
+
+export interface LatestAppVersionInfo {
+  versionCode: number;
+  versionName: string;
+  apkUrl: string;
+  notes?: string;
+}
+
+export async function fetchLatestAppVersion(): Promise<LatestAppVersionInfo> {
+  return requestJson<LatestAppVersionInfo>("/api/app-version");
+}

@@ -44,7 +44,8 @@ class Settings:
         self.gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
         self.gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
         self.auto_delete_audio: bool = _parse_bool(os.getenv("AUTO_DELETE_AUDIO"), default=False)
-        self.max_audio_mb: int = max(1, min(25, int(os.getenv("MAX_AUDIO_MB", "15") or "15")))
+        self.max_audio_mb: int = max(1, min(200, int(os.getenv("MAX_AUDIO_MB", "100") or "100")))
+        self.github_repo: str = os.getenv("GITHUB_REPO", "akashraval3709-prog/ascii-leaddesk").strip()
 
 
 @lru_cache(maxsize=1)
