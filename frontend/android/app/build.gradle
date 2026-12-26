@@ -9,10 +9,21 @@ def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
 def appVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "1").toInteger()
 def appVersionName = System.getenv("ANDROID_VERSION_NAME") ?: "1.0"
+def persistentDebugKeystore = file("${System.getProperty('user.home')}/.android/ascii-leaddesk-debug.keystore")
 
 android {
     namespace = "com.asciiwebstudio.leaddesk"
     compileSdk = rootProject.ext.compileSdkVersion
+    signingConfigs {
+        debug {
+            if (persistentDebugKeystore.exists()) {
+                storeFile persistentDebugKeystore
+                storePassword "android"
+                keyAlias "androiddebugkey"
+                keyPassword "android"
+            }
+        }
+    }
     defaultConfig {
         applicationId "com.asciiwebstudio.leaddesk"
         minSdkVersion rootProject.ext.minSdkVersion
@@ -26,6 +37,9 @@ android {
         }
     }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

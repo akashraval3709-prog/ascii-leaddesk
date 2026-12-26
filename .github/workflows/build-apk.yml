@@ -33,9 +33,25 @@ jobs:
       - name: Cache persistent Android debug keystore for in-place updates
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
-          restore-keys: android-debug-keystore-
+          path: ~/.android/ascii-leaddesk-debug.keystore
+          key: android-leaddesk-keystore-v2
+          restore-keys: android-leaddesk-keystore-
+
+      - name: Ensure persistent Android debug keystore exists
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/ascii-leaddesk-debug.keystore ]; then
+            keytool -genkey -v \
+              -keystore ~/.android/ascii-leaddesk-debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=ASCII LeadDesk,O=ASCII WEB STUDIO,C=IN"
+          fi
+          keytool -list -v -keystore ~/.android/ascii-leaddesk-debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA256|Valid" || true
 
       - name: Accept Android SDK licenses
         run: |
@@ -71,12 +87,6 @@ jobs:
       - name: Build Debug APK
         working-directory: frontend/android
         run: ./gradlew assembleDebug --no-daemon
-
-      - name: Log signing certificate SHA-256 fingerprint
-        run: |
-          if [ -f ~/.android/debug.keystore ]; then
-            keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA256|Valid" || true
-          fi
 
       - name: Prepare APK and version.json
         run: |
