@@ -1,0 +1,16 @@
+{
+  "appId": "com.asciiwebstudio.leaddesk",
+  "appName": "ASCII LeadDesk",
+  "webDir": "dist",
+  "server": {
+    "url": "https://ascii-leaddesk.pages.dev",
+    "androidScheme": "https",
+    "allowNavigation": [
+      "ascii-leaddesk.pages.dev",
+      "ascii-leaddesk-api.onrender.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}
