@@ -42,6 +42,13 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           fi
 
+      - name: Compute APK version
+        run: |
+          VC=$((100 + GITHUB_RUN_NUMBER))
+          VN="1.0.${GITHUB_RUN_NUMBER}"
+          echo "ANDROID_VERSION_CODE=$VC" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=$VN" >> "$GITHUB_ENV"
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: |
@@ -60,26 +67,14 @@ jobs:
         working-directory: frontend/android
         run: chmod +x gradlew
 
-      - name: Build Debug APK with auto-incremented version
+      - name: Build Debug APK
         working-directory: frontend/android
-        env:
-          ANDROID_VERSION_CODE: ${{ 100 + github.run_number }}
-          ANDROID_VERSION_NAME: "1.0.${{ github.run_number }}"
         run: ./gradlew assembleDebug --no-daemon
 
       - name: Prepare APK and version.json
         run: |
           cp frontend/android/app/build/outputs/apk/debug/app-debug.apk ascii-leaddesk.apk
-          VC=$((100 + ${{ github.run_number }}))
-          VN="1.0.${{ github.run_number }}"
-          cat <<EOF > version.json
-          {
-            "versionCode": $VC,
-            "versionName": "$VN",
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/ascii-leaddesk.apk",
-            "notes": "Updated Android Call Sync & In-App Updater (v$VN)"
-          }
-          EOF
+          python3 -c "import json, os; json.dump({'versionCode': int(os.environ['ANDROID_VERSION_CODE']), 'versionName': os.environ['ANDROID_VERSION_NAME'], 'apkUrl': 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/latest/ascii-leaddesk.apk', 'notes': 'Updated Android Call Sync & In-App Updater (v' + os.environ['ANDROID_VERSION_NAME'] + ')'}, open('version.json', 'w'), indent=2)"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
