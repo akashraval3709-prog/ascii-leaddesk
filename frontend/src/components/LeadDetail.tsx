@@ -361,7 +361,7 @@ export function LeadDetail({
           {translateError && (
             <p className="mt-1 text-[11px] text-red-600">{translateError}</p>
           )}
-          <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-700">
+          <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">
             {displaySummary || (
               <span className="italic text-slate-400">No notes added yet. Tap Edit to add context.</span>
             )}
@@ -438,7 +438,7 @@ export function LeadDetail({
                   </span>
                 </div>
                 {(activeCache?.[`note:${latestCallEntry.log.id}`] || latestCallEntry.log.note) && (
-                  <p className="text-xs leading-relaxed text-slate-600">
+                  <p className="text-xs leading-relaxed text-slate-600 whitespace-pre-wrap">
                     {activeCache?.[`note:${latestCallEntry.log.id}`] || latestCallEntry.log.note}
                   </p>
                 )}
@@ -598,7 +598,7 @@ export function LeadDetail({
                         </span>
                       </div>
                       {(activeCache?.[`note:${log.id}`] || log.note) && (
-                        <p className="text-xs leading-relaxed text-slate-700">
+                        <p className="text-xs leading-relaxed text-slate-700 whitespace-pre-wrap">
                           {activeCache?.[`note:${log.id}`] || log.note}
                         </p>
                       )}

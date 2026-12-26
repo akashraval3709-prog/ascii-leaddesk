@@ -237,6 +237,264 @@ def _transcode_file_to_mp3_if_needed(
     return raw_path, fallback_mime, filename or "recording.aac"
 
 
+_CHUNK_DURATION_SECONDS = 600  # 10-minute chunks for long calls
+_CHUNK_THRESHOLD_SECONDS = 660  # Only split calls longer than 11 minutes
+
+_CHUNK_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "is_business_call": {"type": "boolean"},
+        "business_name": {"type": "string"},
+        "contact_person": {"type": "string"},
+        "phone": {"type": "string"},
+        "topics": {"type": "array", "items": {"type": "string"}},
+        "numbers_and_budget": {"type": "array", "items": {"type": "string"}},
+        "decisions": {"type": "array", "items": {"type": "string"}},
+        "action_items": {"type": "array", "items": {"type": "string"}},
+        "follow_up_clues": {"type": "string"},
+        "key_points": {"type": "string"},
+    },
+    "required": [
+        "is_business_call",
+        "topics",
+        "numbers_and_budget",
+        "decisions",
+        "action_items",
+        "key_points",
+    ],
+}
+
+
+def _get_audio_duration_seconds(audio_path: Path) -> Optional[float]:
+    """Read audio duration in seconds using ffmpeg stderr output."""
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = subprocess.run(
+            [ffmpeg_exe, "-i", str(audio_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if match:
+            hrs, mins, secs = int(match.group(1)), int(match.group(2)), float(match.group(3))
+            return hrs * 3600 + mins * 60 + secs
+    except Exception:
+        logger.debug("Could not probe audio duration for %s", audio_path)
+    return None
+
+
+def _split_audio_into_chunks(
+    audio_path: Path, workdir: Path, chunk_seconds: int = _CHUNK_DURATION_SECONDS
+) -> List[Path]:
+    """Split a long audio file into compact 10-minute mono MP3 chunks on disk."""
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return []
+
+    chunk_dir = workdir / "chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    pattern = str(chunk_dir / "part_%03d.mp3")
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-i",
+                str(audio_path),
+                "-f",
+                "segment",
+                "-segment_time",
+                str(chunk_seconds),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "24k",
+                pattern,
+            ],
+            capture_output=True,
+            timeout=300,
+        )
+        if proc.returncode != 0:
+            logger.warning("ffmpeg chunk split failed: %s", proc.stderr.decode(errors="ignore")[:300])
+            return []
+        chunks = sorted(chunk_dir.glob("part_*.mp3"))
+        return [c for c in chunks if c.exists() and c.stat().st_size > 1024]
+    except Exception:
+        logger.exception("Unexpected error splitting audio into chunks.")
+        return []
+
+
+def _format_mmss(total_seconds: int) -> str:
+    mins, secs = divmod(max(0, total_seconds), 60)
+    return f"{mins}:{secs:02d}"
+
+
+def _run_chunked_gemini_analysis(
+    chunks: List[Path],
+    total_duration_seconds: int,
+    tz_offset_minutes: int,
+    mode: str,
+    caller_phone: Optional[str],
+    existing_lead_name: Optional[str],
+    filename_hint: Optional[str],
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Analyze each 10-min audio chunk separately, then merge into one structured CRM summary."""
+    from google import genai
+
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GEMINI_API_KEY is not configured on the backend yet.",
+        )
+
+    now_utc = utc_now()
+    clamped_offset = max(-840, min(840, tz_offset_minutes))
+    local_now = now_utc + timedelta(minutes=clamped_offset)
+    tomorrow_dt = local_now + timedelta(days=1)
+    day_after_dt = local_now + timedelta(days=2)
+    next_week_dt = local_now + timedelta(days=7)
+    offset_hours = clamped_offset // 60
+    offset_mins = abs(clamped_offset % 60)
+    sign = "+" if clamped_offset >= 0 else "-"
+    tz_label = f"UTC{sign}{abs(offset_hours):02d}:{offset_mins:02d}"
+    tz_iso_offset = f"{sign}{abs(offset_hours):02d}:{offset_mins:02d}"
+
+    client = genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options={"timeout": 90_000, "retry_options": {"attempts": 1}},
+    )
+
+    chunk_models = []
+    for m in ["gemini-3.5-flash-lite", "gemini-4-hydrogen", settings.gemini_model]:
+        if m and m not in chunk_models:
+            chunk_models.append(m)
+
+    merge_models = []
+    for m in ["gemini-4-hydrogen", "gemini-3.5-flash-lite", settings.gemini_model]:
+        if m and m not in merge_models:
+            merge_models.append(m)
+
+    extracted_parts: List[Dict[str, Any]] = []
+    total_chunks = len(chunks)
+
+    for i, chunk_path in enumerate(chunks):
+        start_sec = i * _CHUNK_DURATION_SECONDS
+        end_sec = min(total_duration_seconds, (i + 1) * _CHUNK_DURATION_SECONDS)
+        span_label = f"{_format_mmss(start_sec)} – {_format_mmss(end_sec)}"
+        pct = 25 + int((i / max(1, total_chunks)) * 50)
+        if progress_cb:
+            progress_cb(pct, f"Analyzing part {i + 1}/{total_chunks} ({span_label})...")
+
+        b64_audio = base64.b64encode(chunk_path.read_bytes()).decode("utf-8")
+        chunk_prompt = (
+            f"You are analyzing part {i + 1} of {total_chunks} (time range {span_label}) of a Gujarati/Hindi/English phone call recording for ASCII WEB STUDIO.\n"
+            f"Device caller phone: {caller_phone or 'Unknown'}. Matched lead: {existing_lead_name or 'None'}. Filename hint: {filename_hint or 'None'}.\n"
+            "Listen CAREFULLY to this exact segment ONLY. NEVER invent, guess, or hallucinate words or topics not clearly spoken.\n"
+            "If this segment is mostly silence/noise, leave arrays empty and set key_points=''.\n"
+            "Extract factual notes in concise English:\n"
+            "- is_business_call: true if any business, client, project, registration, marketing, pricing, app, or team work discussion occurs.\n"
+            "- topics: exact topics discussed in this segment (include specific names like LLP, Udyam, Meta Ads, QR Code, etc.).\n"
+            "- numbers_and_budget: EVERY exact price, budget, fee, quantity, percentage, or duration mentioned (e.g. '₹8,000–₹15,000', '₹150–₹200/day', '₹2,000/week').\n"
+            "- decisions: concrete decisions agreed upon.\n"
+            "- action_items: concrete next steps / who will do what.\n"
+            "- follow_up_clues: any mentioned callback day/time (e.g. 'tomorrow morning', 'kal', 'Monday') else ''.\n"
+            "- key_points: clean 2-4 sentence factual English summary of this segment."
+        )
+
+        part_data: Optional[Dict[str, Any]] = None
+        for idx, model_name in enumerate(chunk_models):
+            try:
+                interaction = client.interactions.create(
+                    model=model_name,
+                    input=[
+                        {"type": "text", "text": chunk_prompt},
+                        {"type": "audio", "data": b64_audio, "mime_type": "audio/mp3"},
+                    ],
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": _CHUNK_SCHEMA,
+                    },
+                    store=False,
+                )
+                part_data = json.loads((interaction.output_text or "{}").strip())
+                break
+            except Exception as exc:
+                logger.warning("Chunk %s/%s failed on %s: %s", i + 1, total_chunks, model_name, exc)
+                if idx == len(chunk_models) - 1:
+                    raise
+
+        if part_data:
+            part_data["time_range"] = span_label
+            extracted_parts.append(part_data)
+
+    if progress_cb:
+        progress_cb(80, "Merging all call parts into structured CRM summary...")
+
+    merge_prompt = (
+        "You are the senior CRM assistant for ASCII WEB STUDIO.\n"
+        f"Current local time: {local_now.strftime('%Y-%m-%d %H:%M')} ({local_now.strftime('%A')}, {tz_label}).\n"
+        f"Reference dates: Today={local_now.strftime('%Y-%m-%d')}, Tomorrow={tomorrow_dt.strftime('%Y-%m-%d')}, DayAfter={day_after_dt.strftime('%Y-%m-%d')}, NextWeek={next_week_dt.strftime('%Y-%m-%d')}.\n"
+        f"Total call duration: {_format_mmss(total_duration_seconds)}. Device phone: {caller_phone or 'Unknown'}. Matched lead: {existing_lead_name or 'None'}. Filename hint: {filename_hint or 'None'}.\n"
+        "Below are factual segment-by-segment notes extracted from the FULL recording:\n"
+        f"{json.dumps(extracted_parts, ensure_ascii=False)}\n\n"
+        "Produce ONE accurate, cleanly structured CRM record as JSON matching the schema. "
+        "NEVER invent anything not present in the segment notes.\n"
+        "FORMATTING RULES:\n"
+        "- summary (English): Use this EXACT clean point-wise format with newlines and bullet dots '• ' (skip a section ONLY if completely empty):\n"
+        "Call Type: <Client Inquiry / Internal Team Call / Follow-Up>\n\n"
+        "Main Topics Discussed:\n"
+        "• <Topic (mm:ss – mm:ss)>: <concise factual detail>\n\n"
+        "Key Numbers / Budget:\n"
+        "• <exact ₹ amounts, counts, budgets>\n\n"
+        "Decisions Taken:\n"
+        "• <exact decisions>\n\n"
+        "Next Steps / Action Items:\n"
+        "• <exact action items>\n"
+        "- summary_gu (pure Gujarati, ગુજરાતી લિપિમાં): Exact same clean point-wise structure in natural, pure Gujarati. NEVER use Hindi 'કલ' — always use 'કાલે'. Keep ₹ numbers, technical names (LLP, Udyam, Meta Ads, QR Code), and time ranges intact.\n"
+        "- call_note (English): Crisp 1 sentence headline of the call (e.g. 'Discussed Udyam vs LLP registration, Meta Ads budget, and QR attendance plan.').\n"
+        "- call_note_gu (pure Gujarati): Crisp 1 sentence Gujarati headline.\n"
+        "- transcript (English): Concise chronological breakdown by segment time ranges.\n"
+        "- transcript_gu (pure Gujarati): Concise Gujarati translation of the breakdown.\n"
+        f"- next_follow_up_iso: Resolve any follow_up_clues relative to {local_now.strftime('%Y-%m-%d %H:%M')} with offset {tz_iso_offset} (if 'tomorrow'/'kal' without time -> '{tomorrow_dt.strftime('%Y-%m-%d')}T10:00:00{tz_iso_offset}'). Empty string if none."
+    )
+
+    last_exc: Optional[Exception] = None
+    for idx, model_name in enumerate(merge_models):
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=merge_prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": _AI_SCHEMA,
+                },
+                store=False,
+            )
+            raw_text = (interaction.output_text or "").strip()
+            if raw_text:
+                return json.loads(raw_text)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Merge pass failed on %s: %s", model_name, exc)
+            if idx == len(merge_models) - 1:
+                raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("Empty merge response from Gemini.")
+
+
 def _extract_name_hint_from_filename(filename: Optional[str]) -> Optional[str]:
     if not filename:
         return None
@@ -312,10 +570,19 @@ def _run_gemini_audio_analysis(
         "2. business_name: Business, shop, or client company name mentioned (use matched existing client name if known; if no company name was spoken, use contact/caller name or phone dialer label like filename hint if available).\n"
         "3. contact_person: Person's name if mentioned or known from phone dialer label, else empty string.\n"
         "4. phone: Phone number if spoken or provided in device caller phone, else empty string.\n"
-        "5. summary: Crisp, direct 1-2 sentence CRM-style English summary (action-oriented, covering key requirements, pricing/budget, and next steps). Do NOT start with robotic phrases like 'The caller discusses' or 'The speaker mentions'. Example: 'Discussed website redesign pricing (₹18k) and contact sync fixes. Agreed to review updated quote tomorrow.'\n"
-        "6. summary_gu: Natural, pure, simple Gujarati (ગુજરાતી લિપિમાં) translation of the summary. Do NOT use robotic openings like 'કોલ કરનાર વ્યક્તિ...'. Do NOT use Hindi words like 'કલ' — always use pure Gujarati words like 'કાલે', 'પરમદિવસે', 'સાંજે', 'સવારે'.\n"
-        "7. call_note: Concise 1 sentence English note for the call history log (no robotic 'The caller...' opening).\n"
-        "8. call_note_gu: Natural, pure Gujarati (ગુજરાતી લિપિમાં) 1 sentence note for the call history log (use 'કાલે', never 'કલ').\n"
+        "5. summary: Crisp, factual, STRUCTURED English CRM summary using newlines and bullet dots '• ' (NO robotic 'The caller discusses...' phrasing; keep ONLY sections that actually apply; for very short calls keep 1 bullet per section):\n"
+        "Call Type: <Client Inquiry / Internal Team Call / Follow-Up>\n\n"
+        "Main Topics Discussed:\n"
+        "• <Topic>: <specific factual detail>\n\n"
+        "Key Numbers / Budget:\n"
+        "• <exact ₹ amounts, pricing, counts, or deadlines mentioned — omit section if none>\n\n"
+        "Decisions Taken:\n"
+        "• <concrete decisions — omit section if none>\n\n"
+        "Next Steps / Action Items:\n"
+        "• <exact next steps — omit section if none>\n"
+        "6. summary_gu: Exact same structured point-wise format translated into natural, pure, simple Gujarati (ગુજરાતી લિપિમાં). Keep newlines, '• ' bullets, ₹ amounts, and brand/tech terms. Do NOT use robotic openings like 'કોલ કરનાર વ્યક્તિ...'. Do NOT use Hindi words like 'કલ' — always use pure Gujarati words like 'કાલે', 'પરમદિવસે', 'સાંજે', 'સવારે'.\n"
+        "7. call_note: Concise 1 sentence English headline for the call history log (no robotic 'The caller...' opening).\n"
+        "8. call_note_gu: Natural, pure Gujarati (ગુજરાતી લિપિમાં) 1 sentence headline for the call history log (use 'કાલે', never 'કલ').\n"
         "9. call_outcome: Best matching outcome from the enum.\n"
         "10. status: Best matching lead status from the enum.\n"
         "11. next_follow_up_iso: ALWAYS extract a callback/follow-up date if ANY future timing is mentioned — even casually (e.g. 'tomorrow', 'kal', 'kale', 'aavti kale', 'parame', 'paramdivse', 'next step tomorrow', 'Monday', 'somvare', '2 days', 'next week', 'saanje', 'savare', 'bapore', '10 vage'). "
@@ -528,15 +795,22 @@ def _process_audio_pipeline_from_file(
     )
     final_size = final_path.stat().st_size
 
+    # Auto-chunk long calls (>11 min) so Gemini never skips middle sections or hallucinates
+    probed_duration = _get_audio_duration_seconds(final_path)
+    chunks: List[Path] = []
+    if probed_duration is not None and probed_duration > _CHUNK_THRESHOLD_SECONDS:
+        if progress_cb:
+            progress_cb(22, f"Splitting long call ({_format_mmss(int(probed_duration))}) into 10-min parts...")
+        chunks = _split_audio_into_chunks(final_path, workdir, _CHUNK_DURATION_SECONDS)
+
     # Pass audio_bytes for small files (keeps existing unit test mocks working cleanly) and audio_path for large files
-    inline_bytes = final_path.read_bytes() if final_size <= 15 * 1024 * 1024 else None
+    inline_bytes = final_path.read_bytes() if (not chunks and final_size <= 15 * 1024 * 1024) else None
 
     try:
-        try:
-            ai_data = _run_gemini_audio_analysis(
-                audio_bytes=inline_bytes,
-                audio_path=None if inline_bytes is not None else final_path,
-                mime_type=mime_type,
+        if len(chunks) >= 2:
+            ai_data = _run_chunked_gemini_analysis(
+                chunks=chunks,
+                total_duration_seconds=int(probed_duration or len(chunks) * _CHUNK_DURATION_SECONDS),
                 tz_offset_minutes=tz_offset_minutes,
                 mode=mode,
                 caller_phone=effective_caller_phone,
@@ -544,17 +818,30 @@ def _process_audio_pipeline_from_file(
                 filename_hint=filename_hint,
                 progress_cb=progress_cb,
             )
-        except TypeError:
-            # Backward compatibility for unit test monkeypatches without extra kwargs
-            ai_data = _run_gemini_audio_analysis(
-                audio_bytes=inline_bytes,
-                audio_path=None if inline_bytes is not None else final_path,
-                mime_type=mime_type,
-                tz_offset_minutes=tz_offset_minutes,
-                mode=mode,
-                caller_phone=effective_caller_phone,
-                existing_lead_name=initial_lead_name,
-            )
+        else:
+            try:
+                ai_data = _run_gemini_audio_analysis(
+                    audio_bytes=inline_bytes,
+                    audio_path=None if inline_bytes is not None else final_path,
+                    mime_type=mime_type,
+                    tz_offset_minutes=tz_offset_minutes,
+                    mode=mode,
+                    caller_phone=effective_caller_phone,
+                    existing_lead_name=initial_lead_name,
+                    filename_hint=filename_hint,
+                    progress_cb=progress_cb,
+                )
+            except TypeError:
+                # Backward compatibility for unit test monkeypatches without extra kwargs
+                ai_data = _run_gemini_audio_analysis(
+                    audio_bytes=inline_bytes,
+                    audio_path=None if inline_bytes is not None else final_path,
+                    mime_type=mime_type,
+                    tz_offset_minutes=tz_offset_minutes,
+                    mode=mode,
+                    caller_phone=effective_caller_phone,
+                    existing_lead_name=initial_lead_name,
+                )
     except HTTPException:
         raise
     except Exception as exc:
@@ -1000,7 +1287,7 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
     )
     prompt = (
         f"Translate each string in the JSON array below into {lang_desc}.\n"
-        "Preserve all phone numbers, currency amounts (₹/$), dates, and technical/brand names accurately.\n"
+        "Preserve all phone numbers, currency amounts (₹/$), dates, technical/brand names, line breaks (\\n), and bullet points (•) accurately.\n"
         "Return a JSON object with key 'translations' matching the exact same array length and order.\n\n"
         f"Input JSON array:\n{json.dumps(texts, ensure_ascii=False)}"
     )
