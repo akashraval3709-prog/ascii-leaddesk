@@ -456,7 +456,7 @@ def _run_chunked_gemini_analysis(
         "Main Topics Discussed:\n"
         "• <Topic (mm:ss – mm:ss)>: <concise factual detail>\n\n"
         "Key Numbers / Budget:\n"
-        "• <exact ₹ amounts, counts, budgets>\n\n"
+        "• <Short label>: <exact ₹ amounts, counts, budgets — never list bare numbers without context>\n\n"
         "Decisions Taken:\n"
         "• <exact decisions>\n\n"
         "Next Steps / Action Items:\n"
@@ -1280,6 +1280,23 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
             detail="GEMINI_API_KEY is not configured on the backend.",
         )
 
+    # Preserve exact line breaks deterministically by translating line-by-line
+    flat_lines: List[str] = []
+    line_refs: List[Tuple[int, int, str]] = []  # (text_idx, line_idx, original_line)
+    split_texts: List[List[str]] = []
+    for t_idx, raw_text in enumerate(texts):
+        lines = (raw_text or "").split("\n")
+        split_texts.append([""] * len(lines))
+        for l_idx, line in enumerate(lines):
+            if line.strip():
+                flat_lines.append(line)
+                line_refs.append((t_idx, l_idx, line))
+            else:
+                split_texts[t_idx][l_idx] = line
+
+    if not flat_lines:
+        return texts
+
     lang_desc = (
         "natural, pure, simple Gujarati (ગુજરાતી લિપિમાં). Never use Hindi words like 'કલ'; always use pure Gujarati words like 'કાલે'. Avoid robotic openings like 'કોલ કરનાર વ્યક્તિ...'"
         if target_lang == "gu"
@@ -1287,9 +1304,9 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
     )
     prompt = (
         f"Translate each string in the JSON array below into {lang_desc}.\n"
-        "Preserve all phone numbers, currency amounts (₹/$), dates, technical/brand names, line breaks (\\n), and bullet points (•) accurately.\n"
+        "Preserve all phone numbers, currency amounts (₹/$), dates, time ranges (e.g. 0:00 – 10:00), technical/brand names (LLP, Udyam, Meta Ads, QR Code), and leading bullet characters ('• ') accurately.\n"
         "Return a JSON object with key 'translations' matching the exact same array length and order.\n\n"
-        f"Input JSON array:\n{json.dumps(texts, ensure_ascii=False)}"
+        f"Input JSON array:\n{json.dumps(flat_lines, ensure_ascii=False)}"
     )
     schema = {
         "type": "object",
@@ -1305,7 +1322,7 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
     client = genai.Client(
         api_key=settings.gemini_api_key,
         http_options={
-            "timeout": 30_000,
+            "timeout": 45_000,
             "retry_options": {"attempts": 1},
         },
     )
@@ -1343,10 +1360,13 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
 
             data = json.loads((interaction.output_text or "{}").strip())
             out = data.get("translations") or []
-            if isinstance(out, list) and len(out) == len(texts):
-                return [str(x) for x in out]
             if isinstance(out, list) and len(out) > 0:
-                return [str(out[i]) if i < len(out) else texts[i] for i in range(len(texts))]
+                for i, (t_idx, l_idx, orig_line) in enumerate(line_refs):
+                    translated_line = str(out[i]).strip() if i < len(out) else orig_line
+                    if orig_line.lstrip().startswith("•") and not translated_line.startswith("•"):
+                        translated_line = f"• {translated_line}"
+                    split_texts[t_idx][l_idx] = translated_line
+                return ["\n".join(lines) for lines in split_texts]
         except Exception as exc:
             if idx < len(candidate_models) - 1:
                 continue

@@ -361,8 +361,56 @@ export function LeadDetail({
           {translateError && (
             <p className="mt-1 text-[11px] text-red-600">{translateError}</p>
           )}
-          <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-700 whitespace-pre-wrap">
-            {displaySummary || (
+          <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-700 space-y-1.5">
+            {displaySummary ? (
+              (() => {
+                // Normalize even flattened single-paragraph summaries into clean sections & bullets
+                const normalized = displaySummary
+                  .replace(/\s*(Main Topics Discussed:|Key Numbers \/ Budget:|Decisions Taken:|Next Steps \/ Action Items:|ચર્ચા કરેલા મુખ્ય વિષયો:|મુખ્ય ચર્ચાઓ:|મુખ્ય નંબરો \/ બજેટ:|લીધેલા નિર્ણયો:|આગળનાં પગલાં \/ કરવાનાં કામ:|આગામી પગલાં:)/g, "\n\n$1\n")
+                  .replace(/\s*•\s*/g, "\n• ")
+                  .replace(/\n{3,}/g, "\n\n")
+                  .trim();
+
+                return normalized.split("\n").map((rawLine, idx) => {
+                  const line = rawLine.trim();
+                  if (!line) return <div key={idx} className="h-1" />;
+                  if (line.startsWith("•")) {
+                    const body = line.slice(1).trim();
+                    return (
+                      <div key={idx} className="flex items-start gap-2 pl-1 text-[13px] leading-relaxed text-slate-700">
+                        <span className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-slate-900" />
+                        <span className="min-w-0 flex-1">{body}</span>
+                      </div>
+                    );
+                  }
+                  if (line.endsWith(":") && line.length < 48) {
+                    return (
+                      <div key={idx} className="pt-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-900">
+                        {line.slice(0, -1)}
+                      </div>
+                    );
+                  }
+                  if (
+                    line.startsWith("Call Type:") ||
+                    line.startsWith("કોલનો પ્રકાર:") ||
+                    line.startsWith("કોલ પ્રકાર:")
+                  ) {
+                    const [label, ...rest] = line.split(":");
+                    return (
+                      <div key={idx} className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs">
+                        <span className="font-semibold text-slate-500">{label}:</span>
+                        <span className="font-semibold text-slate-900">{rest.join(":").trim()}</span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <p key={idx} className="text-[13px] leading-relaxed text-slate-700">
+                      {line}
+                    </p>
+                  );
+                });
+              })()
+            ) : (
               <span className="italic text-slate-400">No notes added yet. Tap Edit to add context.</span>
             )}
           </div>
