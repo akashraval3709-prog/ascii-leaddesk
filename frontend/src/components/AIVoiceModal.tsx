@@ -378,14 +378,14 @@ export function AIVoiceModal({
             <label className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 text-center hover:border-slate-400 cursor-pointer">
               <Upload className="h-6 w-6 text-slate-500" />
               <span className="mt-2 text-xs font-semibold text-slate-800">
-                {audioBlob ? audioFilename : "Select call recording (.m4a, .mp3, .aac, .ogg, .wav)"}
+                {audioBlob ? audioFilename : "Select call recording (.awb, .m4a, .mp3, .aac, .ogg, .wav)"}
               </span>
               <span className="mt-0.5 text-[11px] text-slate-500">
                 From Oppo / Samsung / OnePlus Recordings folder (max 15 MB)
               </span>
               <input
                 type="file"
-                accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.amr,.webm"
+                accept="audio/*,.awb,.amr,.3gp,.m4a,.mp3,.wav,.aac,.ogg,.webm"
                 onChange={handleFileSelected}
                 className="hidden"
               />

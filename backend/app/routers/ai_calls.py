@@ -1,9 +1,11 @@
 import base64
 import json
 import logging
+import subprocess
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -30,9 +32,62 @@ _EXT_TO_MIME = {
     ".opus": "audio/opus",
     ".flac": "audio/flac",
     ".webm": "audio/webm",
-    ".amr": "audio/aac",
-    ".3gp": "audio/m4a",
+    ".amr": "audio/amr",
+    ".awb": "audio/amr-wb",
+    ".3gp": "audio/3gpp",
 }
+
+_TRANSCODE_EXTS = {".awb", ".amr", ".3gp"}
+_TRANSCODE_MIMES = {"audio/amr", "audio/amr-wb", "audio/3gpp"}
+
+
+def _transcode_to_mp3_if_needed(
+    audio_bytes: bytes,
+    filename: Optional[str],
+    mime_type: str,
+) -> Tuple[bytes, str, str]:
+    """Convert .awb/.amr/.3gp (Oppo/Android dialer formats) into .mp3 for Gemini & browser playback."""
+    ext = Path(filename or "").suffix.lower()
+    if ext not in _TRANSCODE_EXTS and mime_type not in _TRANSCODE_MIMES:
+        return audio_bytes, mime_type, filename or "recording.m4a"
+
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        logger.warning("imageio-ffmpeg unavailable; falling back to raw audio.")
+        return audio_bytes, "audio/aac", filename or "recording.aac"
+
+    in_suffix = ext if ext else ".awb"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = Path(tmpdir) / f"input{in_suffix}"
+        out_path = Path(tmpdir) / "output.mp3"
+        in_path.write_bytes(audio_bytes)
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-i",
+                str(in_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "32k",
+                str(out_path),
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            mp3_bytes = out_path.read_bytes()
+            new_name = (Path(filename or "recording").stem or "recording") + ".mp3"
+            return mp3_bytes, "audio/mp3", new_name
+
+        logger.warning("ffmpeg transcode failed: %s", proc.stderr.decode(errors="ignore")[:300])
+        return audio_bytes, "audio/aac", filename or "recording.aac"
 
 _MIME_NORMALIZE = {
     "audio/mp4": "audio/m4a",
@@ -228,7 +283,10 @@ async def analyze_audio(
             .order_by(Lead.updated_at.desc(), Lead.id.desc())
         ).first()
 
-    mime_type = _resolve_mime(audio.filename, audio.content_type)
+    raw_mime_type = _resolve_mime(audio.filename, audio.content_type)
+    audio_bytes, mime_type, resolved_filename = _transcode_to_mp3_if_needed(
+        audio_bytes, audio.filename, raw_mime_type
+    )
 
     try:
         ai_data = _run_gemini_audio_analysis(
@@ -281,7 +339,7 @@ async def analyze_audio(
     if should_store_row:
         keep_audio = not settings.auto_delete_audio
         recording_row = CallRecording(
-            filename=(audio.filename or "call-recording.m4a")[:255],
+            filename=resolved_filename[:255],
             mime_type=mime_type,
             size_bytes=len(audio_bytes) if keep_audio else 0,
             audio_data=audio_bytes if keep_audio else None,

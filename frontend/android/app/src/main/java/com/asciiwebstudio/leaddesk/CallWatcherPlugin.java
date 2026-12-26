@@ -1,15 +1,19 @@
 package com.asciiwebstudio.leaddesk;
 
 import android.Manifest;
+import android.app.NotificationManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.provider.CallLog;
 import android.provider.ContactsContract;
 import android.provider.Settings;
 
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
@@ -276,5 +280,60 @@ public class CallWatcherPlugin extends Plugin {
         if (pending.has("phone")) out.put("phone", pending.optString("phone"));
         if (pending.has("leadId")) out.put("leadId", pending.optInt("leadId"));
         call.resolve(out);
+    }
+
+    @PluginMethod
+    public void diagnoseLastCall(PluginCall call) {
+        JSObject out = new JSObject();
+        out.put("detectedAudioCount", CallStore.countAudioFiles(getContext()));
+        if (!hasPerm(Manifest.permission.READ_CALL_LOG)) {
+            out.put("error", "READ_CALL_LOG permission not granted");
+            call.resolve(out);
+            return;
+        }
+        Cursor cursor = null;
+        try {
+            cursor = getContext().getContentResolver().query(
+                    CallLog.Calls.CONTENT_URI,
+                    new String[]{CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.DURATION},
+                    null,
+                    null,
+                    CallLog.Calls.DATE + " DESC"
+            );
+            if (cursor != null && cursor.moveToFirst()) {
+                String number = cursor.getString(0);
+                long dateMs = cursor.getLong(1);
+                long durSec = cursor.getLong(2);
+                boolean ignored = CallStore.isIgnored(getContext(), number);
+                File rec = CallStore.findMatchingRecording(getContext(), number, dateMs, dateMs + durSec * 1000L);
+                out.put("number", number != null ? number : "");
+                out.put("durationSeconds", durSec);
+                out.put("ignored", ignored);
+                out.put("matchedRecording", rec != null ? rec.getAbsolutePath() : "");
+            } else {
+                out.put("error", "No calls found in CallLog");
+            }
+        } catch (Exception e) {
+            out.put("error", e.getMessage());
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void sendTestNotification(PluginCall call) {
+        CallReceiver.ensureChannel(getContext());
+        NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            NotificationCompat.Builder b = new NotificationCompat.Builder(getContext(), CallReceiver.CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                    .setContentTitle("ASCII LeadDesk Test Alert")
+                    .setContentText("Notifications work! Audio files detected: " + CallStore.countAudioFiles(getContext()))
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true);
+            nm.notify(7771, b.build());
+        }
+        call.resolve();
     }
 }

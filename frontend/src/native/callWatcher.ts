@@ -29,6 +29,15 @@ interface CallWatcherPlugin {
   setRecordingFolder: (opts: { path: string }) => Promise<{ path: string; fileCount: number }>;
   setBackendBaseUrl: (opts: { url: string }) => Promise<void>;
   getPendingVoicePrompt: () => Promise<{ phone?: string; leadId?: number } | null>;
+  diagnoseLastCall: () => Promise<{
+    detectedAudioCount?: number;
+    number?: string;
+    durationSeconds?: number;
+    ignored?: boolean;
+    matchedRecording?: string;
+    error?: string;
+  }>;
+  sendTestNotification: () => Promise<void>;
 }
 
 declare global {
@@ -143,4 +152,16 @@ export async function consumePendingVoicePrompt(): Promise<{ phone?: string; lea
   } catch {
     return null;
   }
+}
+
+export async function diagnoseNativeLastCall() {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin) return null;
+  return await plugin.diagnoseLastCall();
+}
+
+export async function sendNativeTestNotification(): Promise<void> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin) return;
+  await plugin.sendTestNotification();
 }

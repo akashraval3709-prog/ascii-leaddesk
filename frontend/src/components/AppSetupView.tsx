@@ -23,12 +23,14 @@ import {
   removeIgnoredNumber,
 } from "../api/client";
 import {
+  diagnoseNativeLastCall,
   getNativeWatcherStatus,
   importAndroidContacts,
   isAndroidNativeApp,
   NativeCallWatcherStatus,
   openNativeAllFilesSettings,
   requestNativePermissions,
+  sendNativeTestNotification,
   setNativeBackendUrl,
   setNativeRecordingFolder,
   syncIgnoreListToAndroid,
@@ -66,6 +68,7 @@ export function AppSetupView({
   const [nativeStatus, setNativeStatus] = useState<NativeCallWatcherStatus | null>(null);
   const [customFolder, setCustomFolder] = useState("");
   const [importingContacts, setImportingContacts] = useState(false);
+  const [diagText, setDiagText] = useState<string | null>(null);
 
   useEffect(() => {
     loadIgnoreAndStats();
@@ -403,7 +406,34 @@ export function AppSetupView({
             >
               <span>Refresh Status</span>
             </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await sendNativeTestNotification();
+                const d = await diagnoseNativeLastCall();
+                if (d) {
+                  setDiagText(
+                    d.error
+                      ? `Error: ${d.error} | Audio files: ${d.detectedAudioCount ?? 0}`
+                      : `Last call: ${d.number} (${d.durationSeconds}s) | Ignored: ${
+                          d.ignored ? "YES" : "NO"
+                        } | Recording: ${d.matchedRecording || "None found"} | Total audio: ${
+                          d.detectedAudioCount ?? 0
+                        }`
+                  );
+                }
+              }}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <span>Test Alert &amp; Check Last Call</span>
+            </button>
           </div>
+
+          {diagText && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-700 break-all">
+              {diagText}
+            </div>
+          )}
 
           <div className="space-y-1.5 pt-1">
             <label className="block text-xs font-medium text-slate-700">

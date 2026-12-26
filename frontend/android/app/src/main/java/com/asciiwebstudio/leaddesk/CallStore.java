@@ -2,7 +2,9 @@ package com.asciiwebstudio.leaddesk;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.os.Environment;
+import android.provider.MediaStore;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -244,13 +246,18 @@ public final class CallStore {
                 if (seen.add(f.getAbsolutePath())) found.add(f);
             }
         }
+        // Fallback: count call-recording-like files from MediaStore (.awb/.amr or path containing recording/call)
+        for (File f : queryMediaStoreRecordings(ctx, 0L, Long.MAX_VALUE)) {
+            if (seen.add(f.getAbsolutePath())) found.add(f);
+        }
         return found.size();
     }
 
     public static boolean isAudioFile(String name) {
         if (name == null) return false;
         String lower = name.toLowerCase();
-        return lower.endsWith(".m4a")
+        return lower.endsWith(".awb")
+                || lower.endsWith(".m4a")
                 || lower.endsWith(".mp3")
                 || lower.endsWith(".aac")
                 || lower.endsWith(".amr")
@@ -260,29 +267,84 @@ public final class CallStore {
                 || lower.endsWith(".opus");
     }
 
+    private static List<File> queryMediaStoreRecordings(Context ctx, long minModMs, long maxModMs) {
+        List<File> out = new ArrayList<>();
+        Cursor c = null;
+        try {
+            c = ctx.getContentResolver().query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    new String[]{
+                            MediaStore.Audio.Media.DATA,
+                            MediaStore.Audio.Media.DATE_MODIFIED,
+                            MediaStore.Audio.Media.DISPLAY_NAME,
+                            MediaStore.Audio.Media.SIZE
+                    },
+                    null,
+                    null,
+                    MediaStore.Audio.Media.DATE_MODIFIED + " DESC"
+            );
+            if (c != null) {
+                int dataIdx = c.getColumnIndex(MediaStore.Audio.Media.DATA);
+                int modIdx = c.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED);
+                int nameIdx = c.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME);
+                int sizeIdx = c.getColumnIndex(MediaStore.Audio.Media.SIZE);
+                int checked = 0;
+                while (c.moveToNext() && checked < 200) {
+                    checked++;
+                    String path = dataIdx >= 0 ? c.getString(dataIdx) : null;
+                    String name = nameIdx >= 0 ? c.getString(nameIdx) : "";
+                    long modSec = modIdx >= 0 ? c.getLong(modIdx) : 0L;
+                    long modMs = modSec * 1000L;
+                    long size = sizeIdx >= 0 ? c.getLong(sizeIdx) : 0L;
+                    if (path == null || size < 1024) continue;
+                    String lowerPath = path.toLowerCase();
+                    String lowerName = name == null ? "" : name.toLowerCase();
+                    boolean looksLikeCallRec = lowerName.endsWith(".awb")
+                            || lowerName.endsWith(".amr")
+                            || lowerPath.contains("record")
+                            || lowerPath.contains("call");
+                    if (!looksLikeCallRec) continue;
+                    if (modMs >= minModMs && modMs <= maxModMs) {
+                        File f = new File(path);
+                        if (f.exists() && f.isFile()) out.add(f);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return out;
+    }
+
     public static File findMatchingRecording(Context ctx, String phone, long callStartMs, long callEndMs) {
         String norm = normalizePhone(phone);
         File best = null;
         long bestDiff = Long.MAX_VALUE;
         Set<String> seen = new java.util.HashSet<>();
 
-        for (File dir : getCandidateRecordingDirs(ctx)) {
-            List<File> batch = new ArrayList<>();
-            collectAudioFiles(dir, 0, batch);
-            for (File f : batch) {
-                if (!seen.add(f.getAbsolutePath())) continue;
-                if (f.length() < 1024) continue;
-                long mod = f.lastModified();
-                String fileDigits = f.getName().replaceAll("\\D+", "");
-                boolean phoneInName = !norm.isEmpty() && fileDigits.contains(norm);
+        long winStart = callStartMs - 15_000L;
+        long winEnd = callEndMs + 60_000L;
 
-                if (mod >= callStartMs - 15_000L && mod <= callEndMs + 45_000L) {
-                    long diff = Math.abs(mod - callEndMs);
-                    if (phoneInName) diff = diff / 4;
-                    if (diff < bestDiff) {
-                        bestDiff = diff;
-                        best = f;
-                    }
+        List<File> candidates = new ArrayList<>();
+        for (File dir : getCandidateRecordingDirs(ctx)) {
+            collectAudioFiles(dir, 0, candidates);
+        }
+        candidates.addAll(queryMediaStoreRecordings(ctx, winStart, winEnd));
+
+        for (File f : candidates) {
+            if (!seen.add(f.getAbsolutePath())) continue;
+            if (f.length() < 1024) continue;
+            long mod = f.lastModified();
+            String fileDigits = f.getName().replaceAll("\\D+", "");
+            boolean phoneInName = !norm.isEmpty() && fileDigits.contains(norm);
+
+            if (mod >= winStart && mod <= winEnd) {
+                long diff = Math.abs(mod - callEndMs);
+                if (phoneInName) diff = diff / 4;
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    best = f;
                 }
             }
         }

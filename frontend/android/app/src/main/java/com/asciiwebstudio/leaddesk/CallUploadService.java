@@ -105,7 +105,7 @@ public class CallUploadService extends Service {
 
                 out.writeBytes("--" + boundary + "\r\n");
                 out.writeBytes("Content-Disposition: form-data; name=\"audio\"; filename=\"" + file.getName() + "\"\r\n");
-                out.writeBytes("Content-Type: audio/m4a\r\n\r\n");
+                out.writeBytes("Content-Type: application/octet-stream\r\n\r\n");
                 try (FileInputStream fis = new FileInputStream(file)) {
                     byte[] buf = new byte[8192];
                     int read;
