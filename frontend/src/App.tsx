@@ -42,6 +42,7 @@ import {
   importAndroidContacts,
   installNativeApkUpdate,
   isAndroidNativeApp,
+  onApkDownloadProgress,
   setNativeBackendUrl,
   syncClientsToAndroid,
   syncIgnoreListToAndroid,
@@ -86,6 +87,11 @@ export default function App() {
   const [apkUpdateStatus, setApkUpdateStatus] = useState<string | null>(null);
   const [apkSignatureMismatch, setApkSignatureMismatch] = useState(false);
   const [apkUpdating, setApkUpdating] = useState(false);
+  const [apkProgress, setApkProgress] = useState<{
+    percent: number;
+    phase: "downloading" | "installing";
+    sizeLabel?: string;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -138,6 +144,34 @@ export default function App() {
 
   useEffect(() => {
     if (!isAndroidNativeApp()) return;
+    let active = true;
+
+    const checkApkUpdate = async () => {
+      try {
+        const [localVer, latestVer] = await Promise.all([
+          getNativeAppVersion(),
+          fetchLatestAppVersion(),
+        ]);
+        if (!active || !localVer || !latestVer) return;
+        if (latestVer.versionCode > localVer.versionCode) {
+          setAvailableApkUpdate(latestVer);
+        } else {
+          setAvailableApkUpdate(null);
+          setApkProgress(null);
+          setApkUpdateStatus(null);
+        }
+      } catch {
+        // Ignore update check failure when offline
+      }
+    };
+
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        checkApkUpdate();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+
     (async () => {
       await setNativeBackendUrl(API_BASE_URL);
       const st = await getNativeWatcherStatus();
@@ -158,7 +192,7 @@ export default function App() {
         // ignore offline
       }
       const pendingVoice = await consumePendingVoicePrompt();
-      if (pendingVoice && (pendingVoice.phone || pendingVoice.leadId || pendingVoice.filePath)) {
+      if (active && pendingVoice && (pendingVoice.phone || pendingVoice.leadId || pendingVoice.filePath)) {
         const found = pendingVoice.leadId
           ? leads.find((l) => l.id === pendingVoice.leadId) || null
           : null;
@@ -169,28 +203,13 @@ export default function App() {
         setAiModalOpen(true);
       }
 
-      const checkApkUpdate = async () => {
-        try {
-          const [localVer, latestVer] = await Promise.all([
-            getNativeAppVersion(),
-            fetchLatestAppVersion(),
-          ]);
-          if (localVer && latestVer && latestVer.versionCode > localVer.versionCode) {
-            setAvailableApkUpdate(latestVer);
-          }
-        } catch {
-          // Ignore update check failure when offline
-        }
-      };
-
       await checkApkUpdate();
-      const onVis = () => {
-        if (document.visibilityState === "visible") {
-          checkApkUpdate();
-        }
-      };
-      document.addEventListener("visibilitychange", onVis);
     })();
+
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   // PWA install prompt listener
@@ -854,7 +873,7 @@ export default function App() {
       {availableApkUpdate && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
           <div className="fixed inset-0 bg-slate-900/75 backdrop-blur-[2px]" />
-          <div className="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3">
+          <div className="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3.5">
             <div className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
               Required Update · v{availableApkUpdate.versionName}
             </div>
@@ -865,6 +884,30 @@ export default function App() {
               {availableApkUpdate.notes ||
                 "Includes required Android call-sync and updater improvements. Please install this update before continuing."}
             </p>
+
+            {/* Green Download / Install Progress Bar with Percentage */}
+            {apkProgress && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  <span className="text-emerald-900">
+                    {apkProgress.phase === "installing"
+                      ? "Installing update..."
+                      : "Downloading update..."}
+                  </span>
+                  <span className="text-emerald-700 tabular-nums">
+                    {apkProgress.percent}%
+                    {apkProgress.sizeLabel ? ` (${apkProgress.sizeLabel})` : ""}
+                  </span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-emerald-100">
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-all duration-200 ease-out"
+                    style={{ width: `${Math.max(4, Math.min(100, apkProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             {apkUpdateStatus && (
               <div
                 className={`rounded-lg border px-3 py-2 text-xs ${
@@ -876,6 +919,7 @@ export default function App() {
                 {apkUpdateStatus}
               </div>
             )}
+
             <div className="flex flex-col gap-2 pt-1">
               <button
                 type="button"
@@ -883,39 +927,82 @@ export default function App() {
                 onClick={async () => {
                   setApkUpdating(true);
                   setApkSignatureMismatch(false);
-                  setApkUpdateStatus("Downloading update...");
+                  setApkUpdateStatus(null);
+                  setApkProgress({ percent: 2, phase: "downloading" });
+
+                  let receivedNativeEvent = false;
+                  const unsub = onApkDownloadProgress((ev) => {
+                    receivedNativeEvent = true;
+                    const sizeLabel =
+                      ev.downloadedBytes && ev.totalBytes && ev.totalBytes > 0
+                        ? `${(ev.downloadedBytes / (1024 * 1024)).toFixed(1)}/${(
+                            ev.totalBytes /
+                            (1024 * 1024)
+                          ).toFixed(1)} MB`
+                        : ev.downloadedBytes
+                        ? `${(ev.downloadedBytes / (1024 * 1024)).toFixed(1)} MB`
+                        : undefined;
+                    setApkProgress({
+                      percent: Math.max(1, Math.min(100, Math.round(ev.percent))),
+                      phase: ev.phase,
+                      sizeLabel,
+                    });
+                  });
+
+                  // Smooth fallback progress ticker for older APKs without progress events
+                  const fallbackTimer = window.setInterval(() => {
+                    if (receivedNativeEvent) return;
+                    setApkProgress((prev) => {
+                      if (!prev) return { percent: 8, phase: "downloading" };
+                      if (prev.percent >= 92) return prev;
+                      const step = prev.percent < 50 ? 7 : prev.percent < 80 ? 3 : 1;
+                      return { ...prev, percent: Math.min(92, prev.percent + step) };
+                    });
+                  }, 280);
+
                   try {
                     const res = await installNativeApkUpdate(availableApkUpdate.apkUrl);
                     if (res?.needsInstallPermission) {
+                      setApkProgress(null);
                       setApkUpdateStatus(
                         "Allow 'Install unknown apps' in Android Settings, then tap Update Now again."
                       );
                     } else if (res?.failed) {
+                      setApkProgress(null);
                       setApkSignatureMismatch(Boolean(res.signatureMismatch));
                       setApkUpdateStatus(
                         res.signatureMismatch
-                          ? "Old APK signature conflict! Tap 'Download APK in Browser' below, uninstall current ASCII LeadDesk once, and install the new APK. Future updates will install automatically in 1 tap."
-                          : `Install failed: ${res.errorMessage || "App not installed."}`
+                          ? "Old app signature mismatch! Tap 'Download APK in Browser' below, uninstall old ASCII LeadDesk once, and install the new APK. Future updates will install automatically."
+                          : res.errorMessage || "Update was not completed. Try again or use Browser download."
                       );
                     } else if (res?.installed) {
+                      setApkProgress({ percent: 100, phase: "installing" });
                       setApkUpdateStatus(null);
                       setAvailableApkUpdate(null);
                     } else {
+                      setApkProgress({ percent: 100, phase: "installing" });
                       setApkUpdateStatus(
-                        "Installer opened — tap 'Update' on Android prompt. If Android says 'App not installed', uninstall the old app once and install via Browser link below."
+                        "Installer opened — tap 'Update'. If Android says 'App not installed', uninstall the old app once and install via the Browser button below."
                       );
                     }
                   } catch (err) {
+                    setApkProgress(null);
                     setApkUpdateStatus(
                       err instanceof Error ? err.message : "Failed to download update."
                     );
                   } finally {
+                    window.clearInterval(fallbackTimer);
+                    unsub();
                     setApkUpdating(false);
                   }
                 }}
-                className="h-11 w-full rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                className="h-11 w-full rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-70 cursor-pointer"
               >
-                {apkUpdating ? "Downloading..." : "Update Now"}
+                {apkUpdating
+                  ? apkProgress?.phase === "installing"
+                    ? "Installing (100%)..."
+                    : `Updating (${apkProgress?.percent ?? 0}%)...`
+                  : "Update Now"}
               </button>
               <a
                 href={availableApkUpdate.apkUrl}

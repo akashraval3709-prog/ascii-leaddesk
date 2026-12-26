@@ -31,10 +31,18 @@ export interface ApkInstallResult {
   started?: boolean;
   installed?: boolean;
   failed?: boolean;
+  canceled?: boolean;
   status?: number;
   signatureMismatch?: boolean;
   errorMessage?: string;
   needsInstallPermission?: boolean;
+}
+
+export interface ApkDownloadProgressEvent {
+  phase: "downloading" | "installing";
+  percent: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
 }
 
 interface CallWatcherPlugin {
@@ -71,6 +79,10 @@ interface CallWatcherPlugin {
   sendTestNotification: () => Promise<void>;
   getAppVersion: () => Promise<{ versionCode: number; versionName: string }>;
   downloadAndInstallApk: (opts: { url: string }) => Promise<ApkInstallResult>;
+  addListener?: (
+    eventName: string,
+    listener: (event: ApkDownloadProgressEvent) => void
+  ) => Promise<{ remove: () => Promise<void> }>;
 }
 
 declare global {
@@ -287,4 +299,27 @@ export async function installNativeApkUpdate(url: string): Promise<ApkInstallRes
   const plugin = getCallWatcherPlugin();
   if (!plugin) return null;
   return await plugin.downloadAndInstallApk({ url });
+}
+
+export function onApkDownloadProgress(
+  callback: (event: ApkDownloadProgressEvent) => void
+): () => void {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin || !plugin.addListener) return () => {};
+  let removed = false;
+  let handle: { remove: () => Promise<void> } | null = null;
+  plugin
+    .addListener("apkDownloadProgress", callback)
+    .then((h) => {
+      if (removed) {
+        h.remove().catch(() => {});
+      } else {
+        handle = h;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    removed = true;
+    handle?.remove().catch(() => {});
+  };
 }

@@ -593,17 +593,50 @@ public class CallWatcherPlugin extends Plugin {
                 if (tmpFile.exists()) tmpFile.delete();
                 if (outFile.exists()) outFile.delete();
 
+                long totalBytes = conn.getContentLengthLong();
+                long estTotal = totalBytes > 0 ? totalBytes : 5_000_000L;
+
+                JSObject initProg = new JSObject();
+                initProg.put("phase", "downloading");
+                initProg.put("percent", 1);
+                initProg.put("downloadedBytes", 0);
+                initProg.put("totalBytes", totalBytes);
+                notifyListeners("apkDownloadProgress", initProg);
+
                 try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmpFile)) {
                     byte[] buf = new byte[16384];
                     int read;
+                    long downloaded = 0;
+                    int lastPercent = 1;
+                    long lastEmitMs = 0L;
                     while ((read = is.read(buf)) != -1) {
                         fos.write(buf, 0, read);
+                        downloaded += read;
+                        int pct = (int) Math.min(totalBytes > 0 ? 99 : 95, Math.max(1, (downloaded * 100L) / estTotal));
+                        long now = System.currentTimeMillis();
+                        if (pct >= lastPercent + 2 || (now - lastEmitMs) >= 180L) {
+                            lastPercent = pct;
+                            lastEmitMs = now;
+                            JSObject prog = new JSObject();
+                            prog.put("phase", "downloading");
+                            prog.put("percent", pct);
+                            prog.put("downloadedBytes", downloaded);
+                            prog.put("totalBytes", totalBytes);
+                            notifyListeners("apkDownloadProgress", prog);
+                        }
                     }
                 }
                 if (tmpFile.length() < 500_000L || !tmpFile.renameTo(outFile)) {
                     call.reject("Downloaded APK file is incomplete (" + tmpFile.length() + " bytes).");
                     return;
                 }
+
+                JSObject instProg = new JSObject();
+                instProg.put("phase", "installing");
+                instProg.put("percent", 100);
+                instProg.put("downloadedBytes", outFile.length());
+                instProg.put("totalBytes", outFile.length());
+                notifyListeners("apkDownloadProgress", instProg);
 
                 // Use PackageInstaller.Session so we receive exact Android failure codes (e.g. signature mismatch)
                 try {
