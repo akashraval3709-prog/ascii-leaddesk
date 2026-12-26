@@ -9,7 +9,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
-from app.models import CallLog, Lead
+from app.models import CallLog, CallRecording, Lead
 from app.schemas import (
     CallLogCreate,
     CallLogOut,
@@ -381,6 +381,13 @@ def log_call(lead_id: int, payload: CallLogCreate, db: Session = Depends(get_db)
         created_at=now,
     )
     db.add(call_entry)
+    db.flush()
+
+    if payload.recording_id is not None:
+        rec = db.get(CallRecording, payload.recording_id)
+        if rec is not None:
+            rec.call_log_id = call_entry.id
+            rec.lead_id = lead.id
 
     fields_set = payload.model_fields_set
     if "status" in fields_set and payload.status is not None:

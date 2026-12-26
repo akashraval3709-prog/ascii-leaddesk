@@ -41,6 +41,10 @@ class Settings:
         self.db_ssl_disabled: bool = _parse_bool(os.getenv("DB_SSL_DISABLED"), default=False)
         self.allowed_origins: List[str] = _parse_origins(os.getenv("ALLOWED_ORIGINS"))
         self.auto_create_tables: bool = _parse_bool(os.getenv("AUTO_CREATE_TABLES"), default=True)
+        self.gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
+        self.gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-helium").strip() or "gemini-helium"
+        self.auto_delete_audio: bool = _parse_bool(os.getenv("AUTO_DELETE_AUDIO"), default=False)
+        self.max_audio_mb: int = max(1, min(25, int(os.getenv("MAX_AUDIO_MB", "15") or "15")))
 
 
 @lru_cache(maxsize=1)

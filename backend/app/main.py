@@ -10,6 +10,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
 from app.database import Base, get_engine
+from app.routers.ai_calls import router as ai_calls_router
+from app.routers.ignore_list import router as ignore_list_router
 from app.routers.leads import router as leads_router
 
 logger = logging.getLogger("ascii_leaddesk")
@@ -110,6 +112,8 @@ def create_app() -> FastAPI:
             )
 
     app.include_router(leads_router)
+    app.include_router(ignore_list_router)
+    app.include_router(ai_calls_router)
     return app
 
 

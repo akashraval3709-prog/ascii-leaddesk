@@ -162,3 +162,89 @@ def test_seed_script():
         assert resp.status_code == 200
         assert len(resp.json()) == 7
 
+
+def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
+    from app.routers import ai_calls
+
+    with setup_clean_app() as client:
+        # Bulk import contacts into Ignore List
+        bulk_resp = client.post(
+            "/api/ignore-list/bulk",
+            json={
+                "items": [
+                    {"phone": "+91 98000 11111", "label": "Team Devid", "source": "contacts_import"},
+                    {"phone": "9800011111", "label": "Duplicate Normalized", "source": "contacts_import"},
+                    {"phone": "+91 98000 22222", "label": "Brother", "source": "contacts_import"},
+                ]
+            },
+        )
+        assert bulk_resp.status_code == 200
+        assert bulk_resp.json()["added"] == 2
+
+        list_resp = client.get("/api/ignore-list")
+        assert list_resp.status_code == 200
+        assert len(list_resp.json()) == 2
+
+        # Delete by phone
+        del_resp = client.delete("/api/ignore-list/by-phone", params={"phone": "9800022222"})
+        assert del_resp.status_code == 204
+
+        # Verify ignored number is skipped when auto_save=true
+        skip_resp = client.post(
+            "/api/ai/analyze-audio",
+            data={"phone": "+91 98000 11111", "auto_save": "true"},
+            files={"audio": ("call.m4a", b"FAKEAUDIO", "audio/m4a")},
+        )
+        assert skip_resp.status_code == 200
+        assert skip_resp.json()["is_business_call"] is False
+        assert "Ignore List" in skip_resp.json()["skipped_reason"]
+
+        # Mock Gemini analysis for non-ignored business call
+        orig_fn = ai_calls._run_gemini_audio_analysis
+
+        def fake_gemini(**_kwargs):
+            return {
+                "is_business_call": True,
+                "business_name": "Sunrise Bakery",
+                "contact_person": "Mahesh",
+                "phone": "+91 97777 88888",
+                "summary": "Needs e-commerce cake ordering website. Budget 25k.",
+                "call_note": "Initial call; send portfolio & quote.",
+                "call_outcome": "Connected",
+                "status": "Interested",
+                "next_follow_up_iso": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                "transcript": "Client wants an online ordering website for Sunrise Bakery.",
+            }
+
+        ai_calls._run_gemini_audio_analysis = fake_gemini
+        try:
+            ai_resp = client.post(
+                "/api/ai/analyze-audio",
+                data={
+                    "phone": "+91 97777 88888",
+                    "duration_seconds": "95",
+                    "auto_save": "true",
+                },
+                files={"audio": ("sunrise.m4a", b"FAKE_M4A_BYTES", "audio/m4a")},
+            )
+            assert ai_resp.status_code == 200
+            body = ai_resp.json()
+            assert body["is_business_call"] is True
+            assert body["saved_lead"]["business_name"] == "Sunrise Bakery"
+            rec_id = body["recording_id"]
+            assert rec_id is not None
+
+            # Stream stored recording
+            play_resp = client.get(f"/api/recordings/{rec_id}")
+            assert play_resp.status_code == 200
+            assert play_resp.content == b"FAKE_M4A_BYTES"
+
+            # Stats & purge
+            stats = client.get("/api/recordings/stats").json()
+            assert stats["count"] == 1
+            purge = client.delete("/api/recordings").json()
+            assert purge["purged"] == 1
+            assert client.get(f"/api/recordings/{rec_id}").status_code == 404
+        finally:
+            ai_calls._run_gemini_audio_analysis = orig_fn
+

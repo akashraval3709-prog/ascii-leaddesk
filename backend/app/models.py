@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import List, Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -81,3 +81,54 @@ class CallLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     lead: Mapped[Lead] = relationship("Lead", back_populates="call_logs")
+    recording: Mapped[Optional["CallRecording"]] = relationship(
+        "CallRecording",
+        back_populates="call_log",
+        cascade="all, delete-orphan",
+        uselist=False,
+        lazy="selectin",
+    )
+
+
+class CallRecording(Base):
+    """Temporary stored call audio + AI transcript (removable via AUTO_DELETE_AUDIO)."""
+
+    __tablename__ = "call_recordings"
+    __table_args__ = (
+        Index("ix_call_recordings_call_log_id", "call_log_id"),
+        Index("ix_call_recordings_lead_id", "lead_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    call_log_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("call_logs.id", ondelete="CASCADE"), nullable=True
+    )
+    lead_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("leads.id", ondelete="CASCADE"), nullable=True
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False, default="recording.m4a")
+    mime_type: Mapped[str] = mapped_column(String(64), nullable=False, default="audio/m4a")
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    audio_data: Mapped[Optional[bytes]] = mapped_column(
+        LargeBinary(length=16_777_215), nullable=True
+    )
+    transcript: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    call_log: Mapped[Optional[CallLog]] = relationship("CallLog", back_populates="recording")
+
+
+class IgnoredNumber(Base):
+    """Phone numbers excluded from call-end prompts and AI processing."""
+
+    __tablename__ = "ignored_numbers"
+    __table_args__ = (
+        Index("ix_ignored_numbers_phone_normalized", "phone_normalized", unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    phone: Mapped[str] = mapped_column(String(32), nullable=False)
+    phone_normalized: Mapped[str] = mapped_column(String(20), nullable=False)
+    label: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

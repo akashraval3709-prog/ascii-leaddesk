@@ -1,4 +1,4 @@
-import { Bell, Plus, RefreshCw, Search, WifiOff, X } from "lucide-react";
+import { Bell, Mic, Plus, RefreshCw, Search, WifiOff, X } from "lucide-react";
 import { NavTab } from "../types";
 
 interface TopBarProps {
@@ -7,6 +7,7 @@ interface TopBarProps {
   search: string;
   onSearchChange: (val: string) => void;
   onAddLead: () => void;
+  onOpenAiVoice: () => void;
   dueCount: number;
   archiveCount: number;
   isOfflineCache: boolean;
@@ -22,6 +23,7 @@ export function TopBar({
   search,
   onSearchChange,
   onAddLead,
+  onOpenAiVoice,
   dueCount,
   archiveCount,
   isOfflineCache,
@@ -119,6 +121,16 @@ export function TopBar({
                 </span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={onOpenAiVoice}
+              title="Log call with AI Voice Note or Recording"
+              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-800 shadow-xs transition hover:bg-slate-50 active:scale-[0.99] cursor-pointer"
+            >
+              <Mic className="h-4 w-4 text-slate-700" />
+              <span className="hidden sm:inline">AI Voice</span>
+            </button>
 
             <button
               type="button"

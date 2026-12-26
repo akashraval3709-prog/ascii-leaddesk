@@ -8,8 +8,11 @@ import {
   Plus,
 } from "lucide-react";
 import {
+  API_BASE_URL,
+  bulkImportIgnoredNumbers,
   createLead,
   deleteLead,
+  fetchIgnoreList,
   fetchLeads,
   getPendingCount,
   loadCachedLeads,
@@ -17,6 +20,7 @@ import {
   syncPendingMutations,
   updateLead,
 } from "./api/client";
+import { AIVoiceModal } from "./components/AIVoiceModal";
 import { BottomNav } from "./components/BottomNav";
 import { CallLogModal } from "./components/CallLogModal";
 import { ExportSettingsView } from "./components/ExportSettingsView";
@@ -26,6 +30,15 @@ import { LeadDrawer } from "./components/LeadDrawer";
 import { PipelineView } from "./components/PipelineView";
 import { StatusFilterValue, StatusPills } from "./components/StatusPills";
 import { TopBar } from "./components/TopBar";
+import {
+  consumePendingVoicePrompt,
+  getNativeWatcherStatus,
+  importAndroidContacts,
+  isAndroidNativeApp,
+  setNativeBackendUrl,
+  syncClientsToAndroid,
+  syncIgnoreListToAndroid,
+} from "./native/callWatcher";
 import { CallLogPayload, Lead, LeadPayload, NavTab } from "./types";
 import { classifyFollowUp } from "./utils/dates";
 import { checkAndNotifyDueLeads, getNotificationsEnabled } from "./utils/notifications";
@@ -53,6 +66,9 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingLead, setEditingLead] = useState<Lead | null>(null);
   const [callModalLead, setCallModalLead] = useState<Lead | null>(null);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiTargetLead, setAiTargetLead] = useState<Lead | null>(null);
+  const [aiInitialPhone, setAiInitialPhone] = useState<string | null>(null);
 
   const [notificationsEnabled, setNotificationsEnabled] = useState(getNotificationsEnabled());
   const [toast, setToast] = useState<string | null>(null);
@@ -100,6 +116,43 @@ export default function App() {
     window.addEventListener("online", handleOnline);
     return () => window.removeEventListener("online", handleOnline);
   }, [refreshLeads]);
+
+  // Sync leads & ignore list to native Android Capacitor CallWatcher
+  useEffect(() => {
+    if (!isAndroidNativeApp()) return;
+    syncClientsToAndroid(leads);
+  }, [leads]);
+
+  useEffect(() => {
+    if (!isAndroidNativeApp()) return;
+    (async () => {
+      await setNativeBackendUrl(API_BASE_URL);
+      const st = await getNativeWatcherStatus();
+      if (st && st.hasContactsPermission && !st.contactsAutoImported) {
+        const contacts = await importAndroidContacts();
+        if (contacts.length > 0) {
+          await bulkImportIgnoredNumbers(
+            contacts.map((c) => ({ phone: c.phone, label: c.label, source: "contacts_import" }))
+          );
+        }
+      }
+      try {
+        const list = await fetchIgnoreList();
+        await syncIgnoreListToAndroid(list);
+      } catch {
+        // ignore offline
+      }
+      const pendingVoice = await consumePendingVoicePrompt();
+      if (pendingVoice && (pendingVoice.phone || pendingVoice.leadId)) {
+        const found = pendingVoice.leadId
+          ? leads.find((l) => l.id === pendingVoice.leadId) || null
+          : null;
+        setAiTargetLead(found);
+        setAiInitialPhone(pendingVoice.phone || null);
+        setAiModalOpen(true);
+      }
+    })();
+  }, []);
 
   // PWA install prompt listener
   useEffect(() => {
@@ -283,6 +336,25 @@ export default function App() {
     showToast(queuedOffline ? "Call logged offline (will sync)." : "Call logged.");
   }
 
+  async function handleSaveAiExtracted(params: {
+    matchedLeadId?: number | null;
+    leadPayload: LeadPayload;
+    callPayload: CallLogPayload;
+  }) {
+    if (params.matchedLeadId) {
+      const { lead } = await logLeadCall(params.matchedLeadId, params.callPayload);
+      setLeads((prev) => prev.map((l) => (l.id === params.matchedLeadId ? lead : l)));
+      setSelectedLeadId(lead.id);
+      showToast("AI call log added to lead.");
+    } else {
+      const { lead: created } = await createLead(params.leadPayload);
+      const { lead: withCall } = await logLeadCall(created.id, params.callPayload);
+      setLeads((prev) => [withCall, ...prev.filter((l) => l.id !== withCall.id)]);
+      setSelectedLeadId(withCall.id);
+      showToast("New lead created from AI audio.");
+    }
+  }
+
   async function handleQuickReschedule(lead: Lead, nextIso: string) {
     const nextStatus =
       lead.status === "New" || lead.status === "Not Interested" ? "Follow-Up" : lead.status;
@@ -329,6 +401,11 @@ export default function App() {
         search={search}
         onSearchChange={setSearch}
         onAddLead={handleOpenAddDrawer}
+        onOpenAiVoice={() => {
+          setAiTargetLead(null);
+          setAiInitialPhone(null);
+          setAiModalOpen(true);
+        }}
         dueCount={globalDueCount}
         archiveCount={statusCounts["Not Interested"] || 0}
         isOfflineCache={isOfflineCache}
@@ -413,6 +490,7 @@ export default function App() {
             onNotificationsChange={setNotificationsEnabled}
             canInstallPwa={Boolean(installPrompt)}
             onInstallPwa={handleInstallPwa}
+            onRefreshLeads={() => refreshLeads(false)}
           />
         ) : (
           /* Master-Detail Two-Column Layout on Desktop, Stacked List on Mobile */
@@ -619,6 +697,12 @@ export default function App() {
                       lead={selectedLead}
                       onEdit={handleOpenEditDrawer}
                       onLogCall={setCallModalLead}
+                      onAiVoiceLog={(l) => {
+                        setAiTargetLead(l);
+                        setAiInitialPhone(l.phone);
+                        setAiModalOpen(true);
+                      }}
+                      onRecordingDeleted={() => refreshLeads(false)}
                       onQuickReschedule={handleQuickReschedule}
                       onDelete={handleDeleteLead}
                     />
@@ -648,6 +732,12 @@ export default function App() {
             lead={selectedLead}
             onEdit={handleOpenEditDrawer}
             onLogCall={setCallModalLead}
+            onAiVoiceLog={(l) => {
+              setAiTargetLead(l);
+              setAiInitialPhone(l.phone);
+              setAiModalOpen(true);
+            }}
+            onRecordingDeleted={() => refreshLeads(false)}
             onQuickReschedule={handleQuickReschedule}
             onDelete={handleDeleteLead}
             onCloseMobile={() => setMobileDetailOpen(false)}
@@ -684,6 +774,15 @@ export default function App() {
         lead={callModalLead}
         onClose={() => setCallModalLead(null)}
         onSubmit={handleLogCallSubmit}
+      />
+
+      {/* AI Voice / Call Recording Modal */}
+      <AIVoiceModal
+        isOpen={aiModalOpen}
+        targetLead={aiTargetLead}
+        initialPhone={aiInitialPhone}
+        onClose={() => setAiModalOpen(false)}
+        onSaveExtracted={handleSaveAiExtracted}
       />
     </div>
   );

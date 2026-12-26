@@ -24,6 +24,9 @@ export interface CallLog {
   outcome: CallOutcome | string;
   note: string | null;
   created_at: string;
+  recording_id?: number | null;
+  has_audio?: boolean;
+  transcript?: string | null;
 }
 
 export interface Lead {
@@ -64,6 +67,38 @@ export interface CallLogPayload {
   next_follow_up_at?: string | null;
   clear_follow_up?: boolean;
   summary?: string | null;
+  recording_id?: number | null;
+}
+
+export interface IgnoredNumber {
+  id: number;
+  phone: string;
+  phone_normalized: string;
+  label: string | null;
+  source: "contacts_import" | "manual" | "notification" | string;
+  created_at: string;
+}
+
+export interface AIExtractionResult {
+  is_business_call: boolean;
+  business_name: string | null;
+  contact_person: string | null;
+  phone: string | null;
+  summary: string;
+  call_note: string;
+  call_outcome: CallOutcome;
+  status: LeadStatus;
+  next_follow_up_at: string | null;
+  transcript: string | null;
+  recording_id: number | null;
+  matched_lead: LeadSummaryRef | null;
+  saved_lead: Lead | null;
+  skipped_reason: string | null;
+}
+
+export interface RecordingStats {
+  count: number;
+  total_bytes: number;
 }
 
 export interface LeadSummaryRef {

@@ -44,11 +44,33 @@ class CallLogOut(BaseModel):
     outcome: str
     note: Optional[str] = None
     created_at: datetime
+    recording_id: Optional[int] = None
+    has_audio: bool = False
+    transcript: Optional[str] = None
 
     @field_validator("called_at", "created_at", mode="after")
     @classmethod
     def _normalize_dt(cls, v: datetime) -> datetime:
         return ensure_utc(v) or v
+
+    @model_validator(mode="before")
+    @classmethod
+    def _attach_recording_meta(cls, data):
+        # Support ORM CallLog instance cleanly
+        if hasattr(data, "__dict__") and hasattr(data, "recording"):
+            rec = getattr(data, "recording", None)
+            return {
+                "id": data.id,
+                "lead_id": data.lead_id,
+                "called_at": data.called_at,
+                "outcome": data.outcome,
+                "note": data.note,
+                "created_at": data.created_at,
+                "recording_id": rec.id if rec else None,
+                "has_audio": bool(rec and rec.size_bytes > 0 and rec.audio_data is not None),
+                "transcript": rec.transcript if rec else None,
+            }
+        return data
 
 
 class CallLogCreate(BaseModel):
@@ -59,6 +81,7 @@ class CallLogCreate(BaseModel):
     next_follow_up_at: Optional[datetime] = None
     clear_follow_up: bool = False
     summary: Optional[str] = Field(default=None, max_length=2000)
+    recording_id: Optional[int] = None
 
     @field_validator("note", "summary", mode="before")
     @classmethod
@@ -210,3 +233,57 @@ class LeadOut(BaseModel):
 class CallLogResponse(BaseModel):
     call_log: CallLogOut
     lead: LeadOut
+
+
+class IgnoredNumberCreate(BaseModel):
+    phone: str = Field(..., min_length=3, max_length=32)
+    label: Optional[str] = Field(default=None, max_length=120)
+    source: Literal["contacts_import", "manual", "notification"] = "manual"
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def _validate_phone(cls, v: str) -> str:
+        return _validate_phone_digits(v, "Phone number")
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _clean_label(cls, v: Optional[str]) -> Optional[str]:
+        return _clean_optional_str(v)
+
+
+class IgnoredNumberBulkCreate(BaseModel):
+    items: List[IgnoredNumberCreate] = Field(..., max_length=5000)
+
+
+class IgnoredNumberOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    phone: str
+    phone_normalized: str
+    label: Optional[str] = None
+    source: str
+    created_at: datetime
+
+    @field_validator("created_at", mode="after")
+    @classmethod
+    def _normalize_dt(cls, v: datetime) -> datetime:
+        return ensure_utc(v) or v
+
+
+class AIExtractionOut(BaseModel):
+    is_business_call: bool = True
+    business_name: Optional[str] = None
+    contact_person: Optional[str] = None
+    phone: Optional[str] = None
+    summary: str = ""
+    call_note: str = ""
+    call_outcome: CallOutcomeLiteral = "Connected"
+    status: LeadStatusLiteral = "Follow-Up"
+    next_follow_up_at: Optional[datetime] = None
+    transcript: Optional[str] = None
+    recording_id: Optional[int] = None
+    matched_lead: Optional[LeadSummaryRef] = None
+    saved_lead: Optional[LeadOut] = None
+    skipped_reason: Optional[str] = None
+

@@ -1,9 +1,12 @@
 import {
+  AIExtractionResult,
   CallLogPayload,
+  IgnoredNumber,
   Lead,
   LeadPayload,
   LeadSummaryRef,
   PhoneCheckResult,
+  RecordingStats,
 } from "../types";
 
 const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || "http://localhost:8000";
@@ -483,4 +486,87 @@ export function getBackendCsvExportUrl(statusFilter?: string, search?: string): 
   if (search && search.trim()) params.set("search", search.trim());
   const qs = params.toString();
   return `${API_BASE_URL}/api/leads/export${qs ? `?${qs}` : ""}`;
+}
+
+export function getRecordingAudioUrl(recordingId: number): string {
+  return `${API_BASE_URL}/api/recordings/${recordingId}`;
+}
+
+export async function fetchIgnoreList(): Promise<IgnoredNumber[]> {
+  return requestJson<IgnoredNumber[]>("/api/ignore-list");
+}
+
+export async function addIgnoredNumber(
+  phone: string,
+  label?: string | null,
+  source: "contacts_import" | "manual" | "notification" = "manual"
+): Promise<IgnoredNumber> {
+  return requestJson<IgnoredNumber>("/api/ignore-list", {
+    method: "POST",
+    body: JSON.stringify({ phone, label: label || null, source }),
+  });
+}
+
+export async function bulkImportIgnoredNumbers(
+  items: { phone: string; label?: string | null; source?: "contacts_import" | "manual" | "notification" }[]
+): Promise<{ added: number; total: number }> {
+  return requestJson<{ added: number; total: number }>("/api/ignore-list/bulk", {
+    method: "POST",
+    body: JSON.stringify({ items }),
+  });
+}
+
+export async function removeIgnoredNumber(id: number): Promise<void> {
+  return requestJson<void>(`/api/ignore-list/${id}`, { method: "DELETE" });
+}
+
+export async function analyzeAudioWithAI(params: {
+  audio: Blob;
+  filename: string;
+  phone?: string | null;
+  leadId?: number | null;
+  durationSeconds?: number | null;
+  mode?: "recording" | "voice_note";
+  autoSave?: boolean;
+}): Promise<AIExtractionResult> {
+  const form = new FormData();
+  form.append("audio", params.audio, params.filename);
+  if (params.phone) form.append("phone", params.phone);
+  if (params.leadId) form.append("lead_id", String(params.leadId));
+  if (params.durationSeconds) form.append("duration_seconds", String(params.durationSeconds));
+  form.append("mode", params.mode || "recording");
+  form.append("auto_save", params.autoSave ? "true" : "false");
+  // Minutes ahead of UTC (e.g. +330 for IST)
+  form.append("tz_offset_minutes", String(-new Date().getTimezoneOffset()));
+
+  const response = await fetch(`${API_BASE_URL}/api/ai/analyze-audio`, {
+    method: "POST",
+    body: form,
+  });
+
+  let data: Record<string, unknown> | null = null;
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const detail = data && data.detail ? String(data.detail) : `AI request failed (${response.status})`;
+    throw new Error(detail);
+  }
+
+  return data as unknown as AIExtractionResult;
+}
+
+export async function fetchRecordingStats(): Promise<RecordingStats> {
+  return requestJson<RecordingStats>("/api/recordings/stats");
+}
+
+export async function deleteRecordingAudio(recordingId: number): Promise<void> {
+  return requestJson<void>(`/api/recordings/${recordingId}`, { method: "DELETE" });
+}
+
+export async function purgeAllRecordings(): Promise<{ purged: number }> {
+  return requestJson<{ purged: number }>("/api/recordings", { method: "DELETE" });
 }

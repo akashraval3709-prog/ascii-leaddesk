@@ -4,12 +4,15 @@ import {
   CalendarClock,
   Check,
   Edit3,
+  FileText,
   MessageCircle,
+  Mic,
   Phone,
   PhoneCall,
   Trash2,
   User,
 } from "lucide-react";
+import { deleteRecordingAudio, getRecordingAudioUrl } from "../api/client";
 import { Lead } from "../types";
 import { formatDateTimeShort, QUICK_FOLLOW_UP_CHIPS } from "../utils/dates";
 import { buildTelLink, buildWhatsAppLink, WHATSAPP_TEMPLATES } from "../utils/phone";
@@ -19,6 +22,8 @@ interface LeadDetailProps {
   lead: Lead;
   onEdit: (lead: Lead) => void;
   onLogCall: (lead: Lead) => void;
+  onAiVoiceLog: (lead: Lead) => void;
+  onRecordingDeleted?: () => void;
   onQuickReschedule: (lead: Lead, nextIso: string) => Promise<void>;
   onDelete: (lead: Lead) => Promise<void>;
   onCloseMobile?: () => void;
@@ -28,6 +33,8 @@ export function LeadDetail({
   lead,
   onEdit,
   onLogCall,
+  onAiVoiceLog,
+  onRecordingDeleted,
   onQuickReschedule,
   onDelete,
   onCloseMobile,
@@ -36,6 +43,8 @@ export function LeadDetail({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [rescheduling, setRescheduling] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
+  const [deletingRecId, setDeletingRecId] = useState<number | null>(null);
 
   const waRaw = lead.whatsapp_same_as_phone ? lead.phone : lead.whatsapp_number || lead.phone;
   const activeTemplate =
@@ -225,30 +234,40 @@ export function LeadDetail({
 
         {/* Call History */}
         <div>
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
               Call History ({lead.call_logs?.length || 0})
             </h3>
-            <button
-              type="button"
-              onClick={() => onLogCall(lead)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
-            >
-              <PhoneCall className="h-3.5 w-3.5" />
-              <span>Log Call</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onAiVoiceLog(lead)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <span>AI Voice</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onLogCall(lead)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <PhoneCall className="h-3.5 w-3.5" />
+                <span>Log Call</span>
+              </button>
+            </div>
           </div>
 
           {!lead.call_logs || lead.call_logs.length === 0 ? (
             <div className="mt-2.5 rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
-              No calls logged yet. Tap <strong>Log Call</strong> after your outreach to track history.
+              No calls logged yet. Tap <strong>Log Call</strong> or <strong>AI Voice</strong> after your outreach.
             </div>
           ) : (
             <ul className="mt-3 space-y-2.5">
               {lead.call_logs.map((log) => (
                 <li
                   key={log.id}
-                  className="rounded-xl border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.02)]"
+                  className="rounded-xl border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.02)] space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-800">
@@ -259,7 +278,62 @@ export function LeadDetail({
                     </span>
                   </div>
                   {log.note && (
-                    <p className="mt-2 text-xs leading-relaxed text-slate-600">{log.note}</p>
+                    <p className="text-xs leading-relaxed text-slate-600">{log.note}</p>
+                  )}
+                  {log.has_audio && log.recording_id && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                        <span>Call Recording</span>
+                        <button
+                          type="button"
+                          disabled={deletingRecId === log.recording_id}
+                          onClick={async () => {
+                            if (!log.recording_id) return;
+                            setDeletingRecId(log.recording_id);
+                            try {
+                              await deleteRecordingAudio(log.recording_id);
+                              onRecordingDeleted?.();
+                            } finally {
+                              setDeletingRecId(null);
+                            }
+                          }}
+                          className="text-red-600 hover:underline cursor-pointer"
+                        >
+                          {deletingRecId === log.recording_id ? "Deleting..." : "Delete Audio"}
+                        </button>
+                      </div>
+                      <audio
+                        controls
+                        preload="none"
+                        src={getRecordingAudioUrl(log.recording_id)}
+                        className="h-9 w-full"
+                      />
+                    </div>
+                  )}
+                  {log.transcript && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedTranscriptId(
+                            expandedTranscriptId === log.id ? null : log.id
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      >
+                        <FileText className="h-3 w-3" />
+                        <span>
+                          {expandedTranscriptId === log.id
+                            ? "Hide AI Transcript"
+                            : "View AI Transcript"}
+                        </span>
+                      </button>
+                      {expandedTranscriptId === log.id && (
+                        <p className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap">
+                          {log.transcript}
+                        </p>
+                      )}
+                    </div>
                   )}
                 </li>
               ))}
