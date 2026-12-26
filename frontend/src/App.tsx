@@ -399,13 +399,32 @@ export default function App() {
     leadPayload: LeadPayload;
     callPayload: CallLogPayload;
   }) {
-    if (params.matchedLeadId) {
-      const { lead } = await logLeadCall(params.matchedLeadId, params.callPayload);
-      setLeads((prev) => prev.map((l) => (l.id === params.matchedLeadId ? lead : l)));
+    const normDigits = (raw?: string | null) => {
+      const d = (raw || "").replace(/\D/g, "");
+      return d.length > 10 ? d.slice(-10) : d;
+    };
+
+    let targetId = params.matchedLeadId || null;
+    if (!targetId) {
+      const targetPhone = normDigits(params.leadPayload.phone);
+      if (targetPhone.length >= 7) {
+        const existing = leads.find((l) => normDigits(l.phone) === targetPhone);
+        if (existing) {
+          targetId = existing.id;
+        }
+      }
+    }
+
+    if (targetId) {
+      const { lead } = await logLeadCall(targetId, params.callPayload);
+      setLeads((prev) => prev.map((l) => (l.id === targetId ? lead : l)));
       setSelectedLeadId(lead.id);
-      showToast("AI call log added to lead.");
+      showToast("Call log added to existing lead.");
     } else {
-      const { lead: created } = await createLead(params.leadPayload);
+      const { lead: created } = await createLead({
+        ...params.leadPayload,
+        allow_duplicate: false,
+      });
       const { lead: withCall } = await logLeadCall(created.id, params.callPayload);
       setLeads((prev) => [withCall, ...prev.filter((l) => l.id !== withCall.id)]);
       setSelectedLeadId(withCall.id);

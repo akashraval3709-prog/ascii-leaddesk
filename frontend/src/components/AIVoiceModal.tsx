@@ -10,11 +10,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import {
-  analyzeAudioWithAI,
-  getPreferredSummaryLang,
-  setPreferredSummaryLang,
-} from "../api/client";
+import { analyzeAudioWithAI } from "../api/client";
 import {
   isAndroidNativeApp,
   listRecentPhoneRecordings,
@@ -78,7 +74,8 @@ export function AIVoiceModal({
   const [extracted, setExtracted] = useState<AIExtractionResult | null>(null);
   const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
   const [filenameMatchedLead, setFilenameMatchedLead] = useState<Lead | null>(null);
-  const [summaryLang, setSummaryLang] = useState<"en" | "gu">(getPreferredSummaryLang);
+  const [summaryLang, setSummaryLang] = useState<"en" | "gu">("en");
+  const [textEditedByUser, setTextEditedByUser] = useState(false);
 
   const isAndroid = isAndroidNativeApp();
   const [recentRecordings, setRecentRecordings] = useState<RecentRecordingItem[]>([]);
@@ -115,7 +112,8 @@ export function AIVoiceModal({
     setAudioBlob(null);
     setRecordSeconds(0);
     setIsRecording(false);
-    setSummaryLang(getPreferredSummaryLang());
+    setSummaryLang("en");
+    setTextEditedByUser(false);
     setBusinessName(targetLead?.business_name || "");
     setContactPerson(targetLead?.contact_person || "");
     setPhone(targetLead?.phone || initialPhone || "");
@@ -159,6 +157,17 @@ export function AIVoiceModal({
     if (["recording", "voice note", "voice-note", "call", "audio"].includes(lower)) return "";
     if (/^[\d\W]+$/.test(cleaned)) return "";
     return cleaned;
+  }
+
+  function normalizePhoneLast10(raw?: string | null): string {
+    const d = (raw || "").replace(/\D/g, "");
+    return d.length > 10 ? d.slice(-10) : d;
+  }
+
+  function findLeadByPhone(raw?: string | null): Lead | null {
+    const target = normalizePhoneLast10(raw);
+    if (target.length < 7) return null;
+    return allLeads.find((l) => normalizePhoneLast10(l.phone) === target) || null;
   }
 
   function matchLeadByFilename(filename: string): { lead: Lead | null; nameHint: string } {
@@ -390,7 +399,9 @@ export function AIVoiceModal({
       setStatus(res.status || "Follow-Up");
       setOutcome(res.call_outcome || "Connected");
       setNextFollowUpLocal(toLocalDateTimeInputValue(res.next_follow_up_at));
-      applyLanguageToFields(res, summaryLang);
+      setTextEditedByUser(false);
+      setSummaryLang("en");
+      applyLanguageToFields(res, "en");
     } catch (err) {
       setError(err instanceof Error ? err.message : "AI analysis failed.");
     } finally {
@@ -422,8 +433,24 @@ export function AIVoiceModal({
 
     setSaving(true);
     try {
+      const phoneMatch = findLeadByPhone(resolvedPhone);
       const matchedId =
-        targetLead?.id || extracted?.matched_lead?.id || filenameMatchedLead?.id || null;
+        targetLead?.id ||
+        extracted?.matched_lead?.id ||
+        filenameMatchedLead?.id ||
+        phoneMatch?.id ||
+        null;
+
+      // Keep canonical DB storage in English when saving directly from AI extraction
+      // (unless the user manually edited the text fields). Users can toggle EN / ગુજ anytime.
+      const useCanonicalEnglish = Boolean(extracted) && !textEditedByUser;
+      const savedSummary = useCanonicalEnglish
+        ? (extracted?.summary || summary).trim()
+        : summary.trim();
+      const savedCallNote = useCanonicalEnglish
+        ? (extracted?.call_note || extracted?.summary || callNote || summary).trim()
+        : callNote.trim() || summary.trim();
+
       await onSaveExtracted({
         matchedLeadId: matchedId,
         leadPayload: {
@@ -433,17 +460,17 @@ export function AIVoiceModal({
           whatsapp_same_as_phone: true,
           whatsapp_number: resolvedPhone,
           status,
-          summary: summary.trim() || null,
+          summary: savedSummary || null,
           next_follow_up_at: fromLocalDateTimeInputValue(nextFollowUpLocal),
-          allow_duplicate: true,
+          allow_duplicate: false,
         },
         callPayload: {
           outcome,
-          note: callNote.trim() || summary.trim() || null,
+          note: savedCallNote || null,
           status,
           next_follow_up_at: fromLocalDateTimeInputValue(nextFollowUpLocal),
           clear_follow_up: !nextFollowUpLocal,
-          summary: summary.trim() || null,
+          summary: savedSummary || null,
           recording_id: extracted?.recording_id || null,
         },
       });
@@ -545,6 +572,22 @@ export function AIVoiceModal({
                   <button
                     type="button"
                     onClick={() => {
+                      const { lead: fnLead, nameHint } = matchLeadByFilename(audioFilename);
+                      const fallbackLead = targetLead || fnLead || findLeadByPhone(phone || initialPhone);
+                      if (fallbackLead) {
+                        setFilenameMatchedLead(fallbackLead);
+                        setBusinessName((prev) => prev || fallbackLead.business_name);
+                        setContactPerson((prev) => prev || fallbackLead.contact_person || "");
+                        setPhone((prev) => prev || fallbackLead.phone);
+                      } else {
+                        if (nameHint) {
+                          setBusinessName((prev) => prev || nameHint);
+                          setContactPerson((prev) => prev || nameHint);
+                        }
+                        if (initialPhone && !isLikelyTimestampDigits(initialPhone)) {
+                          setPhone((prev) => prev || initialPhone);
+                        }
+                      }
                       setManualFallbackOpen(true);
                       if (!callNote && audioFilename) {
                         setCallNote(`Call recording: ${audioFilename}`);
@@ -740,15 +783,20 @@ export function AIVoiceModal({
                 </div>
               )}
 
-              {(extracted?.matched_lead || filenameMatchedLead) && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-                  Matched existing lead:{" "}
-                  <strong>
-                    {extracted?.matched_lead?.business_name || filenameMatchedLead?.business_name}
-                  </strong>{" "}
-                  — will append to its Call History!
-                </div>
-              )}
+              {(() => {
+                const liveMatch =
+                  targetLead ||
+                  extracted?.matched_lead ||
+                  filenameMatchedLead ||
+                  findLeadByPhone(phone);
+                if (!liveMatch) return null;
+                return (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                    Matched existing lead: <strong>{liveMatch.business_name}</strong> — will add to
+                    its Call History (no duplicate)!
+                  </div>
+                );
+              })()}
 
               {extracted && (
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
@@ -761,7 +809,6 @@ export function AIVoiceModal({
                       type="button"
                       onClick={() => {
                         setSummaryLang("en");
-                        setPreferredSummaryLang("en");
                         applyLanguageToFields(extracted, "en");
                       }}
                       className={`rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
@@ -776,7 +823,6 @@ export function AIVoiceModal({
                       type="button"
                       onClick={() => {
                         setSummaryLang("gu");
-                        setPreferredSummaryLang("gu");
                         applyLanguageToFields(extracted, "gu");
                       }}
                       className={`rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
@@ -897,12 +943,15 @@ export function AIVoiceModal({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700">Summary</label>
-                <textarea
-                  rows={2}
-                  value={summary}
-                  onChange={(e) => setSummary(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                />
+                  <textarea
+                    rows={2}
+                    value={summary}
+                    onChange={(e) => {
+                      setSummary(e.target.value);
+                      setTextEditedByUser(true);
+                    }}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                  />
               </div>
 
               <div>
@@ -910,7 +959,10 @@ export function AIVoiceModal({
                 <input
                   type="text"
                   value={callNote}
-                  onChange={(e) => setCallNote(e.target.value)}
+                  onChange={(e) => {
+                    setCallNote(e.target.value);
+                    setTextEditedByUser(true);
+                  }}
                   className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-sm focus:border-slate-900 focus:outline-none"
                 />
               </div>

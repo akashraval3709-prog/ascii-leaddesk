@@ -277,13 +277,18 @@ def _run_gemini_audio_analysis(
     now_utc = utc_now()
     clamped_offset = max(-840, min(840, tz_offset_minutes))
     local_now = now_utc + timedelta(minutes=clamped_offset)
+    tomorrow_dt = local_now + timedelta(days=1)
+    day_after_dt = local_now + timedelta(days=2)
+    next_week_dt = local_now + timedelta(days=7)
     offset_hours = clamped_offset // 60
     offset_mins = abs(clamped_offset % 60)
     sign = "+" if clamped_offset >= 0 else "-"
     tz_label = f"UTC{sign}{abs(offset_hours):02d}:{offset_mins:02d}"
+    tz_iso_offset = f"{sign}{abs(offset_hours):02d}:{offset_mins:02d}"
 
     context_lines = [
         f"Current local date and time: {local_now.strftime('%Y-%m-%d %H:%M')} ({local_now.strftime('%A')}, {tz_label}).",
+        f"Reference dates: Today={local_now.strftime('%Y-%m-%d')}, Tomorrow={tomorrow_dt.strftime('%Y-%m-%d')} ({tomorrow_dt.strftime('%A')}), DayAfterTomorrow={day_after_dt.strftime('%Y-%m-%d')} ({day_after_dt.strftime('%A')}), NextWeek={next_week_dt.strftime('%Y-%m-%d')} ({next_week_dt.strftime('%A')}).",
         f"Audio source mode: {mode} ('voice_note' = user dictating a CRM note; 'recording' = actual phone call recording).",
     ]
     if caller_phone:
@@ -307,15 +312,21 @@ def _run_gemini_audio_analysis(
         "2. business_name: Business, shop, or client company name mentioned (use matched existing client name if known; if no company name was spoken, use contact/caller name or phone dialer label like filename hint if available).\n"
         "3. contact_person: Person's name if mentioned or known from phone dialer label, else empty string.\n"
         "4. phone: Phone number if spoken or provided in device caller phone, else empty string.\n"
-        "5. summary: Concise 1-3 sentence English summary covering all key requirements, pricing/budget, and decisions discussed.\n"
-        "6. summary_gu: Natural, simple Gujarati translation (ગુજરાતી લિપિમાં) of the same summary.\n"
-        "7. call_note: Concise 1-2 sentence English note for the call history log.\n"
-        "8. call_note_gu: Natural, simple Gujarati translation (ગુજરાતી લિપિમાં) of the call history note.\n"
+        "5. summary: Crisp, direct 1-2 sentence CRM-style English summary (action-oriented, covering key requirements, pricing/budget, and next steps). Do NOT start with robotic phrases like 'The caller discusses' or 'The speaker mentions'. Example: 'Discussed website redesign pricing (₹18k) and contact sync fixes. Agreed to review updated quote tomorrow.'\n"
+        "6. summary_gu: Natural, pure, simple Gujarati (ગુજરાતી લિપિમાં) translation of the summary. Do NOT use robotic openings like 'કોલ કરનાર વ્યક્તિ...'. Do NOT use Hindi words like 'કલ' — always use pure Gujarati words like 'કાલે', 'પરમદિવસે', 'સાંજે', 'સવારે'.\n"
+        "7. call_note: Concise 1 sentence English note for the call history log (no robotic 'The caller...' opening).\n"
+        "8. call_note_gu: Natural, pure Gujarati (ગુજરાતી લિપિમાં) 1 sentence note for the call history log (use 'કાલે', never 'કલ').\n"
         "9. call_outcome: Best matching outcome from the enum.\n"
         "10. status: Best matching lead status from the enum.\n"
-        f"11. next_follow_up_iso: Carefully detect ANY callback or follow-up date/time discussed (e.g. 'tomorrow', 'kal', 'aavti kale', 'saanje', '10 vage', 'Monday', 'somvare', '2 days', 'next week'), resolve it relative to {local_now.strftime('%Y-%m-%d %H:%M')} in {tz_label} and output full ISO-8601 with offset (e.g. {local_now.strftime('%Y-%m-%d')}T10:00:00{sign}{abs(offset_hours):02d}:{offset_mins:02d}). If no follow-up date was mentioned, return empty string.\n"
+        "11. next_follow_up_iso: ALWAYS extract a callback/follow-up date if ANY future timing is mentioned — even casually (e.g. 'tomorrow', 'kal', 'kale', 'aavti kale', 'parame', 'paramdivse', 'next step tomorrow', 'Monday', 'somvare', '2 days', 'next week', 'saanje', 'savare', 'bapore', '10 vage'). "
+        f"Use the reference dates above with offset {tz_iso_offset}: "
+        f"if 'tomorrow'/'kal'/'kale' without time -> '{tomorrow_dt.strftime('%Y-%m-%d')}T10:00:00{tz_iso_offset}'; "
+        f"if 'savare'/morning -> '11:00:00'; if 'bapore'/afternoon -> '14:00:00'; if 'saanje'/evening -> '17:00:00'; "
+        f"if 'parame'/'paramdivse'/2 days -> '{day_after_dt.strftime('%Y-%m-%d')}T10:00:00{tz_iso_offset}'; "
+        f"if 'next week'/'aavta athvadiye' -> '{next_week_dt.strftime('%Y-%m-%d')}T10:00:00{tz_iso_offset}'. "
+        "Only return empty string if absolutely no future day, time, or next-day action was mentioned.\n"
         "12. transcript: Clean readable English transcript/key conversation points.\n"
-        "13. transcript_gu: Clean readable Gujarati translation (ગુજરાતી લિપિમાં) of the transcript/key conversation points."
+        "13. transcript_gu: Clean readable pure Gujarati (ગુજરાતી લિપિમાં) translation of the transcript/key conversation points (use 'કાલે', never 'કલ')."
     )
 
     file_size = audio_path.stat().st_size if audio_path else len(audio_bytes or b"")
@@ -983,9 +994,9 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
         )
 
     lang_desc = (
-        "natural, simple, clear Gujarati (ગુજરાતી લિપિમાં)"
+        "natural, pure, simple Gujarati (ગુજરાતી લિપિમાં). Never use Hindi words like 'કલ'; always use pure Gujarati words like 'કાલે'. Avoid robotic openings like 'કોલ કરનાર વ્યક્તિ...'"
         if target_lang == "gu"
-        else "clear, concise business English"
+        else "crisp, clear, action-oriented CRM English. Avoid robotic openings like 'The caller discusses...'"
     )
     prompt = (
         f"Translate each string in the JSON array below into {lang_desc}.\n"
@@ -1007,28 +1018,42 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
     client = genai.Client(
         api_key=settings.gemini_api_key,
         http_options={
-            "timeout": 45_000,
-            "retry_options": {"attempts": 2, "initial_delay": 0.5, "max_delay": 2.0},
+            "timeout": 30_000,
+            "retry_options": {"attempts": 1},
         },
     )
 
     candidate_models = []
-    for m in ["gemini-3.5-flash-lite", "gemini-4-hydrogen", settings.gemini_model]:
+    for m in ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", settings.gemini_model]:
         if m and m not in candidate_models:
             candidate_models.append(m)
 
+    use_minimal_thinking = True
     for idx, model_name in enumerate(candidate_models):
         try:
-            interaction = client.interactions.create(
-                model=model_name,
-                input=prompt,
-                response_format={
+            create_kwargs: Dict[str, Any] = {
+                "model": model_name,
+                "input": prompt,
+                "response_format": {
                     "type": "text",
                     "mime_type": "application/json",
                     "schema": schema,
                 },
-                store=False,
-            )
+                "store": False,
+            }
+            if use_minimal_thinking:
+                create_kwargs["generation_config"] = {"thinking_level": "minimal"}
+
+            try:
+                interaction = client.interactions.create(**create_kwargs)
+            except Exception as exc:
+                if use_minimal_thinking and "thinking_level" in str(exc).lower():
+                    use_minimal_thinking = False
+                    create_kwargs.pop("generation_config", None)
+                    interaction = client.interactions.create(**create_kwargs)
+                else:
+                    raise
+
             data = json.loads((interaction.output_text or "{}").strip())
             out = data.get("translations") or []
             if isinstance(out, list) and len(out) == len(texts):

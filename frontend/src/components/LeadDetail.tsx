@@ -15,7 +15,6 @@ import {
 } from "lucide-react";
 import {
   deleteRecordingAudio,
-  getPreferredSummaryLang,
   getRecordingAudioUrl,
   setPreferredSummaryLang,
   translateTexts,
@@ -52,22 +51,30 @@ export function LeadDetail({
   const [deleting, setDeleting] = useState(false);
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
   const [deletingRecId, setDeletingRecId] = useState<number | null>(null);
-  const [viewLang, setViewLang] = useState<"en" | "gu">(getPreferredSummaryLang);
-  const [translating, setTranslating] = useState(false);
+  const [viewLang, setViewLang] = useState<"en" | "gu">("en");
+  const [translatingLang, setTranslatingLang] = useState<"en" | "gu" | null>(null);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [translatedMap, setTranslatedMap] = useState<Record<string, Record<string, string>>>({});
 
+  const containsGujarati = (text?: string | null) =>
+    Boolean(text && /[\u0A80-\u0AFF]/.test(text));
+
+  const cacheVersion = `${lead.id}:${lead.updated_at}:${lead.call_logs?.length || 0}`;
+
   useEffect(() => {
     setTranslateError(null);
+    setTranslatingLang(null);
+    setViewLang(containsGujarati(lead.summary) ? "gu" : "en");
   }, [lead.id]);
 
   async function handleSwitchLanguage(nextLang: "en" | "gu") {
-    setViewLang(nextLang);
-    setPreferredSummaryLang(nextLang);
     setTranslateError(null);
-
-    const cacheKey = `${lead.id}:${nextLang}`;
-    if (translatedMap[cacheKey]) return;
+    const cacheKey = `${cacheVersion}:${nextLang}`;
+    if (translatedMap[cacheKey]) {
+      setViewLang(nextLang);
+      setPreferredSummaryLang(nextLang);
+      return;
+    }
 
     const entries: { key: string; text: string }[] = [];
     if (lead.summary && lead.summary.trim()) {
@@ -81,9 +88,27 @@ export function LeadDetail({
         entries.push({ key: `tr:${log.id}`, text: log.transcript });
       }
     }
-    if (entries.length === 0) return;
+    if (entries.length === 0) {
+      setViewLang(nextLang);
+      setPreferredSummaryLang(nextLang);
+      return;
+    }
 
-    setTranslating(true);
+    // Instant zero-API switch back to canonical English when stored text is not Gujarati
+    const hasGujaratiStored = entries.some((e) => containsGujarati(e.text));
+    if (nextLang === "en" && !hasGujaratiStored) {
+      setViewLang("en");
+      setPreferredSummaryLang("en");
+      return;
+    }
+    // Instant zero-API switch to Gujarati when stored text is already Gujarati
+    if (nextLang === "gu" && hasGujaratiStored && !entries.some((e) => !containsGujarati(e.text))) {
+      setViewLang("gu");
+      setPreferredSummaryLang("gu");
+      return;
+    }
+
+    setTranslatingLang(nextLang);
     try {
       const translated = await translateTexts(
         entries.map((e) => e.text),
@@ -94,14 +119,16 @@ export function LeadDetail({
         bucket[e.key] = translated[idx] ?? e.text;
       });
       setTranslatedMap((prev) => ({ ...prev, [cacheKey]: bucket }));
+      setViewLang(nextLang);
+      setPreferredSummaryLang(nextLang);
     } catch (err) {
       setTranslateError(err instanceof Error ? err.message : "Translation failed.");
     } finally {
-      setTranslating(false);
+      setTranslatingLang(null);
     }
   }
 
-  const activeCache = translatedMap[`${lead.id}:${viewLang}`];
+  const activeCache = translatedMap[`${cacheVersion}:${viewLang}`];
   const displaySummary = (activeCache && activeCache.summary) || lead.summary;
 
   const waRaw = lead.whatsapp_same_as_phone ? lead.phone : lead.whatsapp_number || lead.phone;
@@ -288,7 +315,7 @@ export function LeadDetail({
               <Languages className="ml-1.5 h-3 w-3 text-slate-500" />
               <button
                 type="button"
-                disabled={translating}
+                disabled={translatingLang !== null}
                 onClick={() => handleSwitchLanguage("en")}
                 className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
                   viewLang === "en"
@@ -296,11 +323,11 @@ export function LeadDetail({
                     : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                EN
+                {translatingLang === "en" ? "..." : "EN"}
               </button>
               <button
                 type="button"
-                disabled={translating}
+                disabled={translatingLang !== null}
                 onClick={() => handleSwitchLanguage("gu")}
                 className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
                   viewLang === "gu"
@@ -308,13 +335,13 @@ export function LeadDetail({
                     : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                ગુજ
+                {translatingLang === "gu" ? "..." : "ગુજ"}
               </button>
             </div>
           </div>
-          {translating && (
+          {translatingLang && (
             <p className="mt-1 text-[11px] font-medium text-emerald-700">
-              Translating to {viewLang === "gu" ? "Gujarati..." : "English..."}
+              Translating to {translatingLang === "gu" ? "Gujarati..." : "English..."}
             </p>
           )}
           {translateError && (
