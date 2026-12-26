@@ -69,9 +69,20 @@ export function AppSetupView({
 
   useEffect(() => {
     loadIgnoreAndStats();
-    if (isAndroid) {
-      refreshNative();
-    }
+    if (!isAndroid) return;
+    refreshNative();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        refreshNative();
+      }
+    };
+    const onFocus = () => refreshNative();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [isAndroid]);
 
   async function loadIgnoreAndStats() {
@@ -146,7 +157,8 @@ export function AppSetupView({
     setIgnoreMsg(null);
     setImportingContacts(true);
     try {
-      await requestNativePermissions();
+      const permStatus = await requestNativePermissions();
+      if (permStatus) setNativeStatus(permStatus);
       const contacts = await importAndroidContacts();
       if (contacts.length === 0) {
         setIgnoreMsg("No contacts found or Contacts permission not granted.");
@@ -354,7 +366,8 @@ export function AppSetupView({
             <button
               type="button"
               onClick={async () => {
-                await requestNativePermissions();
+                const st = await requestNativePermissions();
+                if (st) setNativeStatus(st);
                 await refreshNative();
               }}
               className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
@@ -363,7 +376,10 @@ export function AppSetupView({
             </button>
             <button
               type="button"
-              onClick={() => openNativeAllFilesSettings()}
+              onClick={async () => {
+                await openNativeAllFilesSettings();
+                await refreshNative();
+              }}
               className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <FolderOpen className="h-3.5 w-3.5" />
@@ -373,12 +389,19 @@ export function AppSetupView({
               type="button"
               disabled={importingContacts}
               onClick={handleImportContacts}
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
             >
               <Users className="h-3.5 w-3.5" />
               <span>
                 {importingContacts ? "Importing..." : "Import Saved Contacts to Ignore List"}
               </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => refreshNative()}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              <span>Refresh Status</span>
             </button>
           </div>
 

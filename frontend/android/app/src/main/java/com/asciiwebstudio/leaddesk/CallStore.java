@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 public final class CallStore {
     private static final String PREFS = "ascii_leaddesk_native_prefs";
@@ -195,10 +196,13 @@ public final class CallStore {
                 "Recordings/Call",
                 "Call",
                 "Music/Recordings/Call Recordings",
+                "Music/Recordings",
                 "Recordings/Call Recordings",
                 "Recordings",
                 "MIUI/sound_recorder/call_rec",
                 "Sounds/CallRecord",
+                "Sounds",
+                "ColorOS/CallRecord",
                 "AudioRecorder/CallRecord"
         );
         for (String rel : relPaths) {
@@ -217,16 +221,30 @@ public final class CallStore {
         return dirs;
     }
 
-    public static int countAudioFiles(Context ctx) {
-        int count = 0;
-        for (File dir : getCandidateRecordingDirs(ctx)) {
-            File[] files = dir.listFiles();
-            if (files == null) continue;
-            for (File f : files) {
-                if (f.isFile() && isAudioFile(f.getName())) count++;
+    private static void collectAudioFiles(File dir, int depth, List<File> out) {
+        if (dir == null || !dir.exists() || !dir.isDirectory() || depth > 3) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isFile() && isAudioFile(f.getName())) {
+                out.add(f);
+            } else if (f.isDirectory() && depth < 3) {
+                collectAudioFiles(f, depth + 1, out);
             }
         }
-        return count;
+    }
+
+    public static int countAudioFiles(Context ctx) {
+        List<File> found = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        for (File dir : getCandidateRecordingDirs(ctx)) {
+            List<File> batch = new ArrayList<>();
+            collectAudioFiles(dir, 0, batch);
+            for (File f : batch) {
+                if (seen.add(f.getAbsolutePath())) found.add(f);
+            }
+        }
+        return found.size();
     }
 
     public static boolean isAudioFile(String name) {
@@ -246,20 +264,21 @@ public final class CallStore {
         String norm = normalizePhone(phone);
         File best = null;
         long bestDiff = Long.MAX_VALUE;
+        Set<String> seen = new java.util.HashSet<>();
 
         for (File dir : getCandidateRecordingDirs(ctx)) {
-            File[] files = dir.listFiles();
-            if (files == null) continue;
-            for (File f : files) {
-                if (!f.isFile() || !isAudioFile(f.getName()) || f.length() < 1024) continue;
+            List<File> batch = new ArrayList<>();
+            collectAudioFiles(dir, 0, batch);
+            for (File f : batch) {
+                if (!seen.add(f.getAbsolutePath())) continue;
+                if (f.length() < 1024) continue;
                 long mod = f.lastModified();
                 String fileDigits = f.getName().replaceAll("\\D+", "");
                 boolean phoneInName = !norm.isEmpty() && fileDigits.contains(norm);
 
-                // Allow recordings modified around call duration window
                 if (mod >= callStartMs - 15_000L && mod <= callEndMs + 45_000L) {
                     long diff = Math.abs(mod - callEndMs);
-                    if (phoneInName) diff = diff / 4; // Strongly prefer filename containing number
+                    if (phoneInName) diff = diff / 4;
                     if (diff < bestDiff) {
                         bestDiff = diff;
                         best = f;

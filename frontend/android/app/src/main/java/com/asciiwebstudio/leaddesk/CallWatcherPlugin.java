@@ -25,6 +25,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -33,12 +34,27 @@ import java.util.Set;
         name = "CallWatcher",
         permissions = {
                 @Permission(
-                        alias = "callWatcherPerms",
+                        alias = "callPhone",
                         strings = {
                                 Manifest.permission.READ_PHONE_STATE,
-                                Manifest.permission.READ_CALL_LOG,
-                                Manifest.permission.READ_CONTACTS
+                                Manifest.permission.READ_CALL_LOG
                         }
+                ),
+                @Permission(
+                        alias = "contacts",
+                        strings = { Manifest.permission.READ_CONTACTS }
+                ),
+                @Permission(
+                        alias = "storageLegacy",
+                        strings = { Manifest.permission.READ_EXTERNAL_STORAGE }
+                ),
+                @Permission(
+                        alias = "mediaAudio",
+                        strings = { Manifest.permission.READ_MEDIA_AUDIO }
+                ),
+                @Permission(
+                        alias = "notifications",
+                        strings = { Manifest.permission.POST_NOTIFICATIONS }
                 )
         }
 )
@@ -50,7 +66,7 @@ public class CallWatcherPlugin extends Plugin {
 
     private boolean hasAllFilesAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            return Environment.isExternalStorageManager();
+            return Environment.isExternalStorageManager() || hasPerm(Manifest.permission.READ_MEDIA_AUDIO);
         }
         return hasPerm(Manifest.permission.READ_EXTERNAL_STORAGE);
     }
@@ -86,41 +102,31 @@ public class CallWatcherPlugin extends Plugin {
 
     @PluginMethod
     public void requestPermissions(PluginCall call) {
-        java.util.List<String> needed = new java.util.ArrayList<>();
-        if (!hasPerm(Manifest.permission.READ_PHONE_STATE)) {
-            needed.add(Manifest.permission.READ_PHONE_STATE);
-        }
-        if (!hasPerm(Manifest.permission.READ_CALL_LOG)) {
-            needed.add(Manifest.permission.READ_CALL_LOG);
+        List<String> aliases = new ArrayList<>();
+        if (!hasPerm(Manifest.permission.READ_PHONE_STATE) || !hasPerm(Manifest.permission.READ_CALL_LOG)) {
+            aliases.add("callPhone");
         }
         if (!hasPerm(Manifest.permission.READ_CONTACTS)) {
-            needed.add(Manifest.permission.READ_CONTACTS);
+            aliases.add("contacts");
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && !hasPerm(Manifest.permission.POST_NOTIFICATIONS)) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && !hasPerm(Manifest.permission.READ_MEDIA_AUDIO)) {
-            needed.add(Manifest.permission.READ_MEDIA_AUDIO);
-        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-                && !hasPerm(Manifest.permission.READ_EXTERNAL_STORAGE)) {
-            needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (!hasPerm(Manifest.permission.POST_NOTIFICATIONS)) {
+                aliases.add("notifications");
+            }
+            if (!hasPerm(Manifest.permission.READ_MEDIA_AUDIO)) {
+                aliases.add("mediaAudio");
+            }
+        } else {
+            if (!hasPerm(Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                aliases.add("storageLegacy");
+            }
         }
 
-        if (needed.isEmpty()) {
+        if (aliases.isEmpty()) {
             call.resolve(buildStatusObject());
             return;
         }
-        requestPermissionForAliases(new String[]{"callWatcherPerms"}, call, "permsCallback");
-        // Also request Android 13+ notification/media permissions via ActivityCompat
-        if (getActivity() != null) {
-            androidx.core.app.ActivityCompat.requestPermissions(
-                    getActivity(),
-                    needed.toArray(new String[0]),
-                    9012
-            );
-        }
+        requestPermissionForAliases(aliases.toArray(new String[0]), call, "permsCallback");
     }
 
     @PermissionCallback
@@ -135,8 +141,26 @@ public class CallWatcherPlugin extends Plugin {
                 Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
                 intent.setData(Uri.parse("package:" + getContext().getPackageName()));
                 getActivity().startActivity(intent);
+                call.resolve();
+                return;
             } catch (Exception e) {
-                Intent intent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                try {
+                    Intent intent = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                    getActivity().startActivity(intent);
+                    call.resolve();
+                    return;
+                } catch (Exception ignored) {}
+            }
+        }
+        // Android 10 and below: request READ_EXTERNAL_STORAGE cleanly via Capacitor permission callback
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            if (!hasPerm(Manifest.permission.READ_EXTERNAL_STORAGE)) {
+                requestPermissionForAliases(new String[]{"storageLegacy"}, call, "permsCallback");
+                return;
+            }
+            if (getActivity() != null) {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.parse("package:" + getContext().getPackageName()));
                 getActivity().startActivity(intent);
             }
         }
@@ -187,7 +211,6 @@ public class CallWatcherPlugin extends Plugin {
                     localArr.put(jRow);
                 }
             }
-            // Merge into existing local ignore map
             for (int i = 0; i < localArr.length(); i++) {
                 JSONObject item = localArr.optJSONObject(i);
                 if (item != null) {
