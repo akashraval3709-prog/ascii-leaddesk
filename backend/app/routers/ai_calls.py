@@ -60,33 +60,37 @@ def _transcode_to_mp3_if_needed(
         return audio_bytes, "audio/aac", filename or "recording.aac"
 
     in_suffix = ext if ext else ".awb"
-    with tempfile.TemporaryDirectory() as tmpdir:
-        in_path = Path(tmpdir) / f"input{in_suffix}"
-        out_path = Path(tmpdir) / "output.mp3"
-        in_path.write_bytes(audio_bytes)
-        proc = subprocess.run(
-            [
-                ffmpeg_exe,
-                "-y",
-                "-i",
-                str(in_path),
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-b:a",
-                "32k",
-                str(out_path),
-            ],
-            capture_output=True,
-            timeout=30,
-        )
-        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
-            mp3_bytes = out_path.read_bytes()
-            new_name = (Path(filename or "recording").stem or "recording") + ".mp3"
-            return mp3_bytes, "audio/mp3", new_name
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = Path(tmpdir) / f"input{in_suffix}"
+            out_path = Path(tmpdir) / "output.mp3"
+            in_path.write_bytes(audio_bytes)
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-i",
+                    str(in_path),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-b:a",
+                    "32k",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0:
+                mp3_bytes = out_path.read_bytes()
+                new_name = (Path(filename or "recording").stem or "recording") + ".mp3"
+                return mp3_bytes, "audio/mp3", new_name
 
-        logger.warning("ffmpeg transcode failed: %s", proc.stderr.decode(errors="ignore")[:300])
+            logger.warning("ffmpeg transcode failed: %s", proc.stderr.decode(errors="ignore")[:300])
+            return audio_bytes, "audio/aac", filename or "recording.aac"
+    except Exception:
+        logger.exception("Unexpected error during ffmpeg audio transcode.")
         return audio_bytes, "audio/aac", filename or "recording.aac"
 
 _MIME_NORMALIZE = {
@@ -190,8 +194,12 @@ def _run_gemini_audio_analysis(
         "You are the CRM assistant for ASCII WEB STUDIO (a web design & development agency).\n"
         "Listen carefully to this audio (which may be in Gujarati, Hindi, English, or mixed Hinglish/Gujlish).\n"
         + "\n".join(context_lines)
-        + "\n\nExtract structured CRM fields as JSON:\n"
-        "1. is_business_call: Set true if it relates to web/app/digital services, client inquiry, quotation, project follow-up, or a dictated CRM voice note. Set false ONLY if it is clearly casual personal/family conversation.\n"
+        + "\n\nCRITICAL RULE: Never invent or hallucinate names, numbers, or conversations. "
+        "If the audio contains only silence, static, or unintelligible noise with no spoken words, "
+        "set is_business_call=false, business_name='', contact_person='', phone='', "
+        "summary='No audible speech detected.', call_note='Silent or empty audio.', transcript=''.\n\n"
+        "Extract structured CRM fields as JSON:\n"
+        "1. is_business_call: Set true if it relates to web/app/digital services, client inquiry, quotation, project follow-up, or a dictated CRM voice note. Set false if silent or clearly casual personal/family conversation.\n"
         "2. business_name: Business or client company name (use matched existing client name if known, or best name mentioned; empty string if unknown).\n"
         "3. contact_person: Person's name if mentioned, else empty string.\n"
         "4. phone: Phone number if spoken, else empty string.\n"
@@ -306,8 +314,11 @@ async def analyze_audio(
             detail=f"AI audio processing failed: {type(exc).__name__}",
         )
 
+    def _s(val: Any) -> str:
+        return str(val).strip() if val is not None else ""
+
     is_business = bool(ai_data.get("is_business_call", True))
-    extracted_phone = (ai_data.get("phone") or "").strip() or cleaned_phone
+    extracted_phone = _s(ai_data.get("phone")) or cleaned_phone
     if not matched_lead and extracted_phone:
         ext_norm = normalize_phone(extracted_phone)
         if len(ext_norm) >= 7:
@@ -318,14 +329,14 @@ async def analyze_audio(
                 .order_by(Lead.updated_at.desc(), Lead.id.desc())
             ).first()
 
-    business_name = (ai_data.get("business_name") or "").strip() or None
-    contact_person = (ai_data.get("contact_person") or "").strip() or None
-    summary = (ai_data.get("summary") or "").strip()
-    call_note = (ai_data.get("call_note") or "").strip() or summary
-    transcript = (ai_data.get("transcript") or "").strip() or None
+    business_name = _s(ai_data.get("business_name")) or None
+    contact_person = _s(ai_data.get("contact_person")) or None
+    summary = _s(ai_data.get("summary"))
+    call_note = _s(ai_data.get("call_note")) or summary
+    transcript = _s(ai_data.get("transcript")) or None
     outcome = ai_data.get("call_outcome") if ai_data.get("call_outcome") in CALL_OUTCOMES else "Connected"
     lead_status = ai_data.get("status") if ai_data.get("status") in LEAD_STATUSES else "Follow-Up"
-    next_follow_up = _parse_iso_dt(ai_data.get("next_follow_up_iso"))
+    next_follow_up = _parse_iso_dt(_s(ai_data.get("next_follow_up_iso")))
 
     if duration_seconds and duration_seconds > 0 and call_note:
         mins, secs = divmod(duration_seconds, 60)
@@ -333,77 +344,84 @@ async def analyze_audio(
         if dur_label not in call_note:
             call_note = f"[{dur_label}] {call_note}"
 
-    # Store audio temporarily during testing phase (unless AUTO_DELETE_AUDIO=true or skipped non-business)
     recording_row: Optional[CallRecording] = None
-    should_store_row = (is_business or force_save or not auto_save)
-    if should_store_row:
-        keep_audio = not settings.auto_delete_audio
-        recording_row = CallRecording(
-            filename=resolved_filename[:255],
-            mime_type=mime_type,
-            size_bytes=len(audio_bytes) if keep_audio else 0,
-            audio_data=audio_bytes if keep_audio else None,
-            transcript=transcript,
-            created_at=utc_now(),
-        )
-        db.add(recording_row)
-        db.flush()
-
     saved_lead_out: Optional[LeadOut] = None
 
-    if auto_save and (is_business or force_save):
-        now = utc_now()
-        if matched_lead is None:
-            final_phone = extracted_phone or "Unknown"
-            final_name = business_name or contact_person or f"Client {final_phone}"
-            if len(normalize_phone(final_phone)) >= 7:
-                matched_lead = Lead(
-                    business_name=final_name[:180],
-                    contact_person=contact_person[:120] if contact_person else None,
-                    phone=final_phone[:32],
-                    phone_normalized=normalize_phone(final_phone),
-                    whatsapp_number=final_phone[:32],
-                    whatsapp_same_as_phone=True,
-                    status=lead_status,
-                    summary=summary[:2000] if summary else None,
-                    next_follow_up_at=next_follow_up,
-                    created_at=now,
-                    updated_at=now,
-                )
-                db.add(matched_lead)
-                db.flush()
-        else:
-            if lead_status:
-                matched_lead.status = lead_status
-            if next_follow_up is not None:
-                matched_lead.next_follow_up_at = next_follow_up
-            if summary:
-                matched_lead.summary = summary[:2000]
-            if contact_person and not matched_lead.contact_person:
-                matched_lead.contact_person = contact_person[:120]
-            matched_lead.updated_at = now
-
-        if matched_lead is not None:
-            call_entry = CallLog(
-                lead_id=matched_lead.id,
-                called_at=now,
-                outcome=outcome,
-                note=call_note[:2000] if call_note else None,
-                created_at=now,
+    try:
+        should_store_row = is_business or force_save or not auto_save
+        if should_store_row:
+            keep_audio = not settings.auto_delete_audio
+            recording_row = CallRecording(
+                filename=resolved_filename[:255],
+                mime_type=mime_type,
+                size_bytes=len(audio_bytes) if keep_audio else 0,
+                audio_data=audio_bytes if keep_audio else None,
+                transcript=transcript,
+                created_at=utc_now(),
             )
-            db.add(call_entry)
+            db.add(recording_row)
             db.flush()
-            if recording_row is not None:
-                recording_row.call_log_id = call_entry.id
-                recording_row.lead_id = matched_lead.id
+
+        if auto_save and (is_business or force_save):
+            now = utc_now()
+            if matched_lead is None:
+                final_phone = extracted_phone or "Unknown"
+                final_name = business_name or contact_person or f"Client {final_phone}"
+                if len(normalize_phone(final_phone)) >= 7:
+                    matched_lead = Lead(
+                        business_name=final_name[:180],
+                        contact_person=contact_person[:120] if contact_person else None,
+                        phone=final_phone[:32],
+                        phone_normalized=normalize_phone(final_phone),
+                        whatsapp_number=final_phone[:32],
+                        whatsapp_same_as_phone=True,
+                        status=lead_status,
+                        summary=summary[:2000] if summary else None,
+                        next_follow_up_at=next_follow_up,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(matched_lead)
+                    db.flush()
+            else:
+                if lead_status:
+                    matched_lead.status = lead_status
+                if next_follow_up is not None:
+                    matched_lead.next_follow_up_at = next_follow_up
+                if summary:
+                    matched_lead.summary = summary[:2000]
+                if contact_person and not matched_lead.contact_person:
+                    matched_lead.contact_person = contact_person[:120]
+                matched_lead.updated_at = now
+
+            if matched_lead is not None:
+                call_entry = CallLog(
+                    lead_id=matched_lead.id,
+                    called_at=now,
+                    outcome=outcome,
+                    note=call_note[:2000] if call_note else None,
+                    created_at=now,
+                )
+                db.add(call_entry)
+                db.flush()
+                if recording_row is not None:
+                    recording_row.call_log_id = call_entry.id
+                    recording_row.lead_id = matched_lead.id
+                db.commit()
+                db.refresh(matched_lead)
+                saved_lead_out = LeadOut.model_validate(matched_lead)
+            else:
+                db.commit()
+        elif recording_row is not None:
             db.commit()
-            db.refresh(matched_lead)
-            saved_lead_out = LeadOut.model_validate(matched_lead)
-        else:
-            db.commit()
-    elif recording_row is not None:
-        db.commit()
-        db.refresh(recording_row)
+            db.refresh(recording_row)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed saving AI call analysis to database.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Could not save call analysis ({type(exc).__name__}).",
+        )
 
     return AIExtractionOut(
         is_business_call=is_business,

@@ -67,7 +67,7 @@ class CallLogOut(BaseModel):
                 "note": data.note,
                 "created_at": data.created_at,
                 "recording_id": rec.id if rec else None,
-                "has_audio": bool(rec and rec.size_bytes > 0 and rec.audio_data is not None),
+                "has_audio": bool(rec and (rec.size_bytes or 0) > 0),
                 "transcript": rec.transcript if rec else None,
             }
         return data

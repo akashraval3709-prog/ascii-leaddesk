@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, LargeBinary, String, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship
 
 from app.database import Base
 from app.utils import utc_now
@@ -109,8 +109,8 @@ class CallRecording(Base):
     filename: Mapped[str] = mapped_column(String(255), nullable=False, default="recording.m4a")
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False, default="audio/m4a")
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    audio_data: Mapped[Optional[bytes]] = mapped_column(
-        LargeBinary(length=16_777_215), nullable=True
+    audio_data: Mapped[Optional[bytes]] = deferred(
+        mapped_column(LargeBinary(length=16_777_215), nullable=True)
     )
     transcript: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

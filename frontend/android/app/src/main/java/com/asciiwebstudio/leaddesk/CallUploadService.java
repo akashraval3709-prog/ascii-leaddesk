@@ -82,72 +82,97 @@ public class CallUploadService extends Service {
         }
 
         String boundary = "----LeadDeskBoundary" + System.currentTimeMillis();
-        String endpoint = CallStore.getBackendUrl(this) + "/api/ai/analyze-audio";
+        String baseUrl = CallStore.getBackendUrl(this);
+        String endpoint = baseUrl + "/api/ai/analyze-audio";
 
-        HttpURLConnection conn = null;
+        // Wake up Render free server if sleeping before uploading audio
         try {
-            conn = (HttpURLConnection) new URL(endpoint).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setConnectTimeout(45_000);
-            conn.setReadTimeout(90_000);
-            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            HttpURLConnection wakeConn = (HttpURLConnection) new URL(baseUrl + "/health").openConnection();
+            wakeConn.setRequestMethod("GET");
+            wakeConn.setConnectTimeout(45_000);
+            wakeConn.setReadTimeout(45_000);
+            wakeConn.getResponseCode();
+            wakeConn.disconnect();
+        } catch (Exception ignored) {}
 
-            int tzMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(endpoint).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(45_000);
+                conn.setReadTimeout(90_000);
+                conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
 
-            try (DataOutputStream out = new DataOutputStream(conn.getOutputStream())) {
-                writeFormField(out, boundary, "phone", phone == null ? "" : phone);
-                if (leadId > 0) writeFormField(out, boundary, "lead_id", String.valueOf(leadId));
-                writeFormField(out, boundary, "duration_seconds", String.valueOf(duration));
-                writeFormField(out, boundary, "tz_offset_minutes", String.valueOf(tzMinutes));
-                writeFormField(out, boundary, "auto_save", "true");
-                writeFormField(out, boundary, "mode", "recording");
+                int tzMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000;
 
-                out.writeBytes("--" + boundary + "\r\n");
-                out.writeBytes("Content-Disposition: form-data; name=\"audio\"; filename=\"" + file.getName() + "\"\r\n");
-                out.writeBytes("Content-Type: application/octet-stream\r\n\r\n");
-                try (FileInputStream fis = new FileInputStream(file)) {
-                    byte[] buf = new byte[8192];
-                    int read;
-                    while ((read = fis.read(buf)) != -1) {
-                        out.write(buf, 0, read);
+                try (DataOutputStream out = new DataOutputStream(conn.getOutputStream())) {
+                    writeFormField(out, boundary, "phone", phone == null ? "" : phone);
+                    if (leadId > 0) writeFormField(out, boundary, "lead_id", String.valueOf(leadId));
+                    writeFormField(out, boundary, "duration_seconds", String.valueOf(duration));
+                    writeFormField(out, boundary, "tz_offset_minutes", String.valueOf(tzMinutes));
+                    writeFormField(out, boundary, "auto_save", "true");
+                    writeFormField(out, boundary, "mode", "recording");
+
+                    out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+                    String safeName = file.getName().replace("\"", "");
+                    out.write(("Content-Disposition: form-data; name=\"audio\"; filename=\"" + safeName + "\"\r\n").getBytes(StandardCharsets.UTF_8));
+                    out.write("Content-Type: application/octet-stream\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+                    try (FileInputStream fis = new FileInputStream(file)) {
+                        byte[] buf = new byte[8192];
+                        int read;
+                        while ((read = fis.read(buf)) != -1) {
+                            out.write(buf, 0, read);
+                        }
+                    }
+                    out.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+
+                int code = conn.getResponseCode();
+                if ((code == 502 || code == 503) && attempt == 1) {
+                    conn.disconnect();
+                    try { Thread.sleep(3000L); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+
+                InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                StringBuilder sb = new StringBuilder();
+                if (stream != null) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
                     }
                 }
-                out.writeBytes("\r\n--" + boundary + "--\r\n");
-                out.flush();
-            }
 
-            int code = conn.getResponseCode();
-            InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            StringBuilder sb = new StringBuilder();
-            if (stream != null) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                }
-            }
-
-            if (code >= 200 && code < 300) {
-                JSONObject json = new JSONObject(sb.toString());
-                if (!json.optBoolean("is_business_call", true) && json.isNull("saved_lead")) {
-                    notifyResult(resultNotifId, "Skipped Personal Call", json.optString("skipped_reason", "Not a business call."));
+                if (code >= 200 && code < 300) {
+                    JSONObject json = new JSONObject(sb.toString());
+                    if (!json.optBoolean("is_business_call", true) && json.isNull("saved_lead")) {
+                        notifyResult(resultNotifId, "Skipped Personal Call", json.optString("skipped_reason", "Not a business call."));
+                    } else {
+                        String name = json.optString("business_name", phone);
+                        String summary = json.optString("summary", "Saved to ASCII LeadDesk.");
+                        notifyResult(resultNotifId, "Saved: " + name, summary);
+                    }
                 } else {
-                    String name = json.optString("business_name", phone);
-                    String summary = json.optString("summary", "Saved to ASCII LeadDesk.");
-                    notifyResult(resultNotifId, "Saved: " + name, summary);
+                    String detail = "Server error (" + code + ")";
+                    try {
+                        JSONObject err = new JSONObject(sb.toString());
+                        if (err.has("detail")) detail = err.getString("detail");
+                    } catch (Exception ignored) {}
+                    notifyResult(resultNotifId, "LeadDesk AI Error", detail);
                 }
-            } else {
-                String detail = "Server error (" + code + ")";
-                try {
-                    JSONObject err = new JSONObject(sb.toString());
-                    if (err.has("detail")) detail = err.getString("detail");
-                } catch (Exception ignored) {}
-                notifyResult(resultNotifId, "LeadDesk AI Error", detail);
+                return;
+            } catch (Exception e) {
+                if (attempt == 1) {
+                    try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
+                    continue;
+                }
+                notifyResult(resultNotifId, "LeadDesk Upload Failed", e.getMessage() != null ? e.getMessage() : "Network error");
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-        } catch (Exception e) {
-            notifyResult(resultNotifId, "LeadDesk Upload Failed", e.getMessage() != null ? e.getMessage() : "Network error");
-        } finally {
-            if (conn != null) conn.disconnect();
         }
     }
 
