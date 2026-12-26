@@ -120,14 +120,14 @@ export function ExportSettingsView({
           <Download className="h-5 w-5 shrink-0 text-slate-400" />
         </div>
 
-        <div className="flex flex-col gap-2 sm:flex-row">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <button
             type="button"
             disabled={downloadingServerCsv}
             onClick={handleDownloadServerCsv}
-            className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
           >
-            <Download className="h-4 w-4" />
+            <Download className="h-4 w-4 shrink-0" />
             <span>{downloadingServerCsv ? "Downloading..." : "Download Server CSV"}</span>
           </button>
           <button
@@ -136,9 +136,9 @@ export function ExportSettingsView({
               downloadLeadsCsvClient(leads);
               setExportMsg("Offline CSV downloaded.");
             }}
-            className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            <Download className="h-4 w-4" />
+            <Download className="h-4 w-4 shrink-0" />
             <span>Instant Offline CSV</span>
           </button>
         </div>

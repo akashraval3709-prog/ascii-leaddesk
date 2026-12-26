@@ -204,66 +204,86 @@ export function AppSetupView({
 
       {/* Web-only: Dedicated APK Install Section */}
       {!isAndroid && (
-        <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4">
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4">
           <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
+            <div className="space-y-1.5 min-w-0">
               <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
-                <CheckCircle2 className="h-3 w-3" />
+                <CheckCircle2 className="h-3 w-3 shrink-0" />
                 <span>APK Ready · Auto-Syncs Live Web UI</span>
               </div>
-              <h3 className="text-base font-semibold text-slate-900 pt-1">
+              <h3 className="text-base sm:text-lg font-semibold tracking-tight text-slate-900">
                 Download ASCII LeadDesk Android App
               </h3>
-              <p className="text-xs leading-relaxed text-slate-600">
-                Install once on your phone. The APK loads this live web interface directly from{" "}
-                <span className="font-medium text-slate-800">ascii-leaddesk.pages.dev</span>, so all future UI updates arrive automatically without reinstalling new APK versions.
-              </p>
             </div>
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white shadow-xs">
               <Smartphone className="h-5 w-5" />
             </div>
           </div>
 
-          <div className="flex flex-col gap-2 sm:flex-row">
+          <p className="text-xs sm:text-sm leading-relaxed text-slate-600">
+            Install once on Oppo F15, Samsung, or OnePlus. The APK loads this live web interface directly from{" "}
+            <span className="font-medium text-slate-900">ascii-leaddesk.pages.dev</span>, so UI updates arrive automatically without reinstalling.
+          </p>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <a
               href={APK_DOWNLOAD_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-medium text-white shadow-xs hover:bg-slate-800"
+              download="ascii-leaddesk.apk"
+              className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 active:scale-[0.99] sm:col-span-2"
             >
-              <Download className="h-4 w-4" />
-              <span>Download Android APK</span>
+              <Download className="h-4 w-4 shrink-0" />
+              <span>Download Android APK (4.9 MB)</span>
             </a>
             <a
               href={RELEASES_PAGE_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex h-11 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex h-12 w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs sm:text-sm font-medium text-slate-700 transition hover:bg-slate-50"
             >
               <span>All Releases</span>
-              <ExternalLink className="h-3.5 w-3.5" />
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
             </a>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2">
-            <div className="text-xs font-semibold text-slate-800">
-              Setup Steps (Oppo F15 / Samsung / OnePlus):
+          <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 sm:p-4 space-y-2.5">
+            <div className="text-xs font-semibold uppercase tracking-wider text-slate-700">
+              Setup Steps (Oppo F15 / Samsung / OnePlus)
             </div>
-            <ol className="list-decimal list-inside space-y-1 text-xs text-slate-600 leading-relaxed">
-              <li>
-                Tap <strong>Download Android APK</strong> and allow &ldquo;Install unknown apps&rdquo; if Android asks.
+            <ul className="space-y-2 text-xs text-slate-600 leading-relaxed">
+              <li className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[11px] font-bold text-white">
+                  1
+                </span>
+                <span>
+                  Tap <strong>Download Android APK</strong> above and allow &ldquo;Install unknown apps&rdquo; if Android asks.
+                </span>
               </li>
-              <li>
-                Open the installed app → go to <strong>App Sync</strong> tab → grant Phone, Call Log, Contacts &amp; All Files access.
+              <li className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[11px] font-bold text-white">
+                  2
+                </span>
+                <span>
+                  Open the installed app → go to <strong>App Sync</strong> tab → grant Phone, Call Log, Contacts &amp; All Files access.
+                </span>
               </li>
-              <li>
-                Tap <strong>Import Saved Contacts to Ignore List</strong> once so personal &amp; team calls are always skipped silently.
+              <li className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[11px] font-bold text-white">
+                  3
+                </span>
+                <span>
+                  Tap <strong>Import Saved Contacts to Ignore List</strong> once so personal &amp; team calls are skipped silently.
+                </span>
               </li>
-              <li>
-                Keep your phone&apos;s default Dialer Auto Call Recording ON — non-ignored calls prompt you with{" "}
-                <strong>[ Save with AI ]</strong> right after hanging up.
+              <li className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-900 text-[11px] font-bold text-white">
+                  4
+                </span>
+                <span>
+                  Keep your phone&apos;s default Dialer Auto Call Recording ON — non-ignored calls prompt you with{" "}
+                  <strong>[ Save with AI ]</strong> right after hanging up.
+                </span>
               </li>
-            </ol>
+            </ul>
           </div>
         </section>
       )}
