@@ -1,4 +1,5 @@
-import { CalendarClock, Download, Kanban, Users } from "lucide-react";
+import { CalendarClock, Download, Kanban, Smartphone, Users } from "lucide-react";
+import { isAndroidNativeApp } from "../native/callWatcher";
 import { NavTab } from "../types";
 
 interface BottomNavProps {
@@ -8,6 +9,7 @@ interface BottomNavProps {
 }
 
 export function BottomNav({ activeTab, onSelectTab, dueCount }: BottomNavProps) {
+  const isAndroid = isAndroidNativeApp();
   const tabs: { id: NavTab; label: string; icon: typeof CalendarClock; badge?: number }[] = [
     {
       id: "today",
@@ -15,8 +17,9 @@ export function BottomNav({ activeTab, onSelectTab, dueCount }: BottomNavProps) 
       icon: CalendarClock,
       badge: dueCount > 0 ? dueCount : undefined,
     },
-    { id: "all", label: "All Leads", icon: Users },
+    { id: "all", label: "Leads", icon: Users },
     { id: "pipeline", label: "Pipeline", icon: Kanban },
+    { id: "app", label: isAndroid ? "App Sync" : "Install", icon: Smartphone },
     { id: "export", label: "Export", icon: Download },
   ];
 
@@ -25,7 +28,7 @@ export function BottomNav({ activeTab, onSelectTab, dueCount }: BottomNavProps) 
       aria-label="Mobile navigation"
       className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/90 lg:hidden pb-safe"
     >
-      <div className="mx-auto grid max-w-lg grid-cols-4">
+      <div className="mx-auto grid max-w-lg grid-cols-5">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const isActive =
@@ -35,7 +38,7 @@ export function BottomNav({ activeTab, onSelectTab, dueCount }: BottomNavProps) 
               key={tab.id}
               type="button"
               onClick={() => onSelectTab(tab.id)}
-              className={`relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`relative flex min-h-[56px] flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
                 isActive ? "text-slate-900" : "text-slate-500 hover:text-slate-800"
               }`}
             >
@@ -47,9 +50,9 @@ export function BottomNav({ activeTab, onSelectTab, dueCount }: BottomNavProps) 
                   </span>
                 )}
               </div>
-              <span>{tab.label}</span>
+              <span className="truncate max-w-full">{tab.label}</span>
               {isActive && (
-                <span className="absolute top-0 h-0.5 w-10 rounded-full bg-slate-900" />
+                <span className="absolute top-0 h-0.5 w-8 rounded-full bg-slate-900" />
               )}
             </button>
           );

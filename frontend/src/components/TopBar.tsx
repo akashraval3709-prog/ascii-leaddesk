@@ -37,22 +37,23 @@ export function TopBar({
     { id: "all", label: "All Leads" },
     { id: "pipeline", label: "Pipeline" },
     { id: "archive", label: "Not Interested", badge: archiveCount > 0 ? archiveCount : undefined },
-    { id: "export", label: "Export & Reminders" },
+    { id: "app", label: "App & Ignore" },
+    { id: "export", label: "Export" },
   ];
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/90 pt-safe">
       <div className="mx-auto max-w-7xl px-3 sm:px-6">
         {/* Top row: Brand, Desktop Nav, Status & Add Lead */}
-        <div className="flex h-14 items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-sm font-bold text-white shadow-xs">
+        <div className="flex h-14 items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-sm font-bold text-white shadow-xs">
               A
               <span className="ml-0.5 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="truncate text-base font-semibold tracking-tight text-slate-900">
+                <h1 className="whitespace-nowrap text-sm sm:text-base font-semibold tracking-tight text-slate-900">
                   ASCII LeadDesk
                 </h1>
                 {notificationsEnabled && (
@@ -65,7 +66,7 @@ export function TopBar({
                   </span>
                 )}
               </div>
-              <p className="truncate text-[11px] font-medium uppercase tracking-wider text-slate-500">
+              <p className="whitespace-nowrap text-[10px] sm:text-[11px] font-medium uppercase tracking-wider text-slate-500">
                 ASCII WEB STUDIO
               </p>
             </div>
@@ -102,14 +103,14 @@ export function TopBar({
           </nav>
 
           {/* Right actions */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {(isOfflineCache || pendingSyncCount > 0) && (
               <button
                 type="button"
                 onClick={onSyncNow}
                 disabled={isSyncing}
                 title="Sync local changes with server"
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-xs font-medium text-amber-800 hover:bg-amber-100 cursor-pointer"
+                className="inline-flex h-9 sm:h-10 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 sm:px-2.5 text-xs font-medium text-amber-800 hover:bg-amber-100 cursor-pointer"
               >
                 {isOfflineCache ? (
                   <WifiOff className="h-3.5 w-3.5" />
@@ -126,7 +127,7 @@ export function TopBar({
               type="button"
               onClick={onOpenAiVoice}
               title="Log call with AI Voice Note or Recording"
-              className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-800 shadow-xs transition hover:bg-slate-50 active:scale-[0.99] cursor-pointer"
+              className="inline-flex h-9 w-9 sm:h-10 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white sm:px-3 text-xs sm:text-sm font-medium text-slate-800 shadow-xs transition hover:bg-slate-50 active:scale-[0.99] cursor-pointer"
             >
               <Mic className="h-4 w-4 text-slate-700" />
               <span className="hidden sm:inline">AI Voice</span>
@@ -135,9 +136,9 @@ export function TopBar({
             <button
               type="button"
               onClick={onAddLead}
-              className="inline-flex h-10 sm:h-10 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 text-sm font-medium text-white shadow-xs transition hover:bg-slate-800 active:scale-[0.99] cursor-pointer"
+              className="inline-flex h-9 sm:h-10 items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-slate-900 px-2.5 sm:px-3.5 text-xs sm:text-sm font-medium text-white shadow-xs transition hover:bg-slate-800 active:scale-[0.99] cursor-pointer"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-4 w-4 shrink-0" />
               <span>Add Lead</span>
             </button>
           </div>

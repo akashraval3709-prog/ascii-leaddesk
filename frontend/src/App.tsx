@@ -21,6 +21,7 @@ import {
   updateLead,
 } from "./api/client";
 import { AIVoiceModal } from "./components/AIVoiceModal";
+import { AppSetupView } from "./components/AppSetupView";
 import { BottomNav } from "./components/BottomNav";
 import { CallLogModal } from "./components/CallLogModal";
 import { ExportSettingsView } from "./components/ExportSettingsView";
@@ -479,6 +480,12 @@ export default function App() {
             }}
             onQuickLogCall={(lead) => setCallModalLead(lead)}
           />
+        ) : activeTab === "app" ? (
+          <AppSetupView
+            canInstallPwa={Boolean(installPrompt)}
+            onInstallPwa={handleInstallPwa}
+            onRefreshLeads={() => refreshLeads(false)}
+          />
         ) : activeTab === "export" ? (
           <ExportSettingsView
             leads={leads}
@@ -488,9 +495,6 @@ export default function App() {
             onSyncNow={() => refreshLeads(true)}
             notificationsEnabled={notificationsEnabled}
             onNotificationsChange={setNotificationsEnabled}
-            canInstallPwa={Boolean(installPrompt)}
-            onInstallPwa={handleInstallPwa}
-            onRefreshLeads={() => refreshLeads(false)}
           />
         ) : (
           /* Master-Detail Two-Column Layout on Desktop, Stacked List on Mobile */

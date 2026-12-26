@@ -15,7 +15,7 @@ export type CallOutcome =
   | "Not Interested"
   | "Converted";
 
-export type NavTab = "today" | "all" | "pipeline" | "archive" | "export";
+export type NavTab = "today" | "all" | "pipeline" | "archive" | "app" | "export";
 
 export interface CallLog {
   id: number;
