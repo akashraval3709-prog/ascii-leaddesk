@@ -300,18 +300,6 @@ async def analyze_audio(
     cleaned_phone = phone.strip() if phone and phone.strip() else None
     phone_norm = normalize_phone(cleaned_phone) if cleaned_phone else ""
 
-    # Respect Ignore List if auto_save is requested from background call watcher
-    if auto_save and not force_save and phone_norm:
-        ignored = db.scalars(
-            select(IgnoredNumber).where(IgnoredNumber.phone_normalized == phone_norm)
-        ).first()
-        if ignored is not None:
-            return AIExtractionOut(
-                is_business_call=False,
-                phone=cleaned_phone,
-                skipped_reason=f"Number is in Ignore List ({ignored.label or ignored.phone}).",
-            )
-
     matched_lead: Optional[Lead] = None
     if lead_id is not None:
         matched_lead = db.scalars(

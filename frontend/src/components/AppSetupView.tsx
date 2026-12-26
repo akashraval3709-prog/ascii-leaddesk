@@ -18,12 +18,15 @@ import {
   API_BASE_URL,
   bulkImportIgnoredNumbers,
   fetchIgnoreList,
+  fetchLatestAppVersion,
   fetchRecordingStats,
+  mergeNativeIgnoreList,
   purgeAllRecordings,
   removeIgnoredNumber,
 } from "../api/client";
 import {
   diagnoseNativeLastCall,
+  getAndroidIgnoreList,
   getNativeAppVersion,
   getNativeWatcherStatus,
   importAndroidContacts,
@@ -37,7 +40,6 @@ import {
   setNativeRecordingFolder,
   syncIgnoreListToAndroid,
 } from "../native/callWatcher";
-import { fetchLatestAppVersion } from "../api/client";
 import { IgnoredNumber, RecordingStats } from "../types";
 
 const APK_DOWNLOAD_URL =
@@ -96,10 +98,17 @@ export function AppSetupView({
   async function loadIgnoreAndStats() {
     setIgnoreLoading(true);
     try {
-      const [list, stats] = await Promise.all([fetchIgnoreList(), fetchRecordingStats()]);
+      let list = await fetchIgnoreList();
+      if (isAndroid) {
+        const nativeRows = await getAndroidIgnoreList();
+        if (nativeRows.length > 0) {
+          list = await mergeNativeIgnoreList(nativeRows);
+        }
+      }
       setIgnoreList(list);
-      setRecStats(stats);
       await syncIgnoreListToAndroid(list);
+      const stats = await fetchRecordingStats();
+      setRecStats(stats);
     } catch {
       // ignore offline
     } finally {
@@ -503,10 +512,10 @@ export function AppSetupView({
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
-              Ignore List — Personal &amp; Team Numbers ({ignoreList.length})
+              This Phone&apos;s Ignore List — Personal &amp; Team ({ignoreList.length})
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Calls from these numbers are silently skipped (no notification, never sent to AI). Remove any number anytime if a client was added by mistake.
+              Stored privately on this device only (never shared with team phones). Calls from these numbers are silently skipped.
             </p>
           </div>
           <ShieldAlert className="h-5 w-5 shrink-0 text-slate-400" />

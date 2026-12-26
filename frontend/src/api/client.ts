@@ -15,6 +15,31 @@ export const API_BASE_URL = RAW_BASE.replace(/\/+$/, "");
 const CACHE_KEY = "ascii_leaddesk_leads_cache_v1";
 const PENDING_QUEUE_KEY = "ascii_leaddesk_pending_queue_v1";
 const DRAFT_KEY = "ascii_leaddesk_lead_draft_v1";
+const DEVICE_IGNORE_KEY = "ascii_leaddesk_device_ignore_list_v1";
+
+function normalizePhoneTail(raw: string): string {
+  const digits = (raw || "").replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function loadDeviceIgnoreList(): IgnoredNumber[] {
+  try {
+    const raw = localStorage.getItem(DEVICE_IGNORE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as IgnoredNumber[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDeviceIgnoreList(items: IgnoredNumber[]): void {
+  try {
+    localStorage.setItem(DEVICE_IGNORE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export class DuplicatePhoneError extends Error {
   existingLeads: LeadSummaryRef[];
@@ -493,7 +518,34 @@ export function getRecordingAudioUrl(recordingId: number): string {
 }
 
 export async function fetchIgnoreList(): Promise<IgnoredNumber[]> {
-  return requestJson<IgnoredNumber[]>("/api/ignore-list");
+  return loadDeviceIgnoreList();
+}
+
+export async function mergeNativeIgnoreList(
+  nativeItems: { phone: string; phone_normalized: string; label?: string | null }[]
+): Promise<IgnoredNumber[]> {
+  const current = loadDeviceIgnoreList();
+  const seen = new Set(current.map((i) => i.phone_normalized));
+  let changed = false;
+  const now = new Date().toISOString();
+  let nextId = current.reduce((m, i) => Math.max(m, i.id), 0) + 1;
+
+  for (const n of nativeItems) {
+    const norm = n.phone_normalized || normalizePhoneTail(n.phone);
+    if (norm.length < 7 || seen.has(norm)) continue;
+    seen.add(norm);
+    current.unshift({
+      id: nextId++,
+      phone: n.phone || norm,
+      phone_normalized: norm,
+      label: n.label || null,
+      source: "notification",
+      created_at: now,
+    });
+    changed = true;
+  }
+  if (changed) saveDeviceIgnoreList(current);
+  return current;
 }
 
 export async function addIgnoredNumber(
@@ -501,23 +553,62 @@ export async function addIgnoredNumber(
   label?: string | null,
   source: "contacts_import" | "manual" | "notification" = "manual"
 ): Promise<IgnoredNumber> {
-  return requestJson<IgnoredNumber>("/api/ignore-list", {
-    method: "POST",
-    body: JSON.stringify({ phone, label: label || null, source }),
-  });
+  const norm = normalizePhoneTail(phone);
+  if (norm.length < 7) {
+    throw new Error("Phone number must contain at least 7 digits.");
+  }
+  const list = loadDeviceIgnoreList();
+  const existing = list.find((i) => i.phone_normalized === norm);
+  if (existing) {
+    if (label && !existing.label) {
+      existing.label = label;
+      saveDeviceIgnoreList(list);
+    }
+    return existing;
+  }
+  const nextId = list.reduce((m, i) => Math.max(m, i.id), 0) + 1;
+  const created: IgnoredNumber = {
+    id: nextId,
+    phone: phone.trim(),
+    phone_normalized: norm,
+    label: label?.trim() || null,
+    source,
+    created_at: new Date().toISOString(),
+  };
+  saveDeviceIgnoreList([created, ...list]);
+  return created;
 }
 
 export async function bulkImportIgnoredNumbers(
   items: { phone: string; label?: string | null; source?: "contacts_import" | "manual" | "notification" }[]
 ): Promise<{ added: number; total: number }> {
-  return requestJson<{ added: number; total: number }>("/api/ignore-list/bulk", {
-    method: "POST",
-    body: JSON.stringify({ items }),
-  });
+  const list = loadDeviceIgnoreList();
+  const seen = new Set(list.map((i) => i.phone_normalized));
+  let nextId = list.reduce((m, i) => Math.max(m, i.id), 0) + 1;
+  const now = new Date().toISOString();
+  let added = 0;
+
+  for (const item of items) {
+    const norm = normalizePhoneTail(item.phone);
+    if (norm.length < 7 || seen.has(norm)) continue;
+    seen.add(norm);
+    list.push({
+      id: nextId++,
+      phone: item.phone.trim(),
+      phone_normalized: norm,
+      label: item.label?.trim() || null,
+      source: item.source || "contacts_import",
+      created_at: now,
+    });
+    added++;
+  }
+  if (added > 0) saveDeviceIgnoreList(list);
+  return { added, total: list.length };
 }
 
 export async function removeIgnoredNumber(id: number): Promise<void> {
-  return requestJson<void>(`/api/ignore-list/${id}`, { method: "DELETE" });
+  const next = loadDeviceIgnoreList().filter((i) => i.id !== id);
+  saveDeviceIgnoreList(next);
 }
 
 export async function analyzeAudioWithAI(params: {

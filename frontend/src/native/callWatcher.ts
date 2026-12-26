@@ -25,6 +25,7 @@ interface CallWatcherPlugin {
   openAllFilesSettings: () => Promise<void>;
   importContacts: () => Promise<{ contacts: ImportedContactItem[] }>;
   syncIgnoreList: (opts: { numbers: { phone: string; phone_normalized: string; label?: string | null }[] }) => Promise<void>;
+  getIgnoreList: () => Promise<{ numbers: { phone: string; phone_normalized: string; label?: string | null }[] }>;
   syncClientPhones: (opts: { clients: { id: number; business_name: string; phone: string }[] }) => Promise<void>;
   setRecordingFolder: (opts: { path: string }) => Promise<{ path: string; fileCount: number }>;
   setBackendBaseUrl: (opts: { url: string }) => Promise<void>;
@@ -114,6 +115,19 @@ export async function syncIgnoreListToAndroid(items: IgnoredNumber[]): Promise<v
     });
   } catch {
     // Ignore native sync failures on web
+  }
+}
+
+export async function getAndroidIgnoreList(): Promise<
+  { phone: string; phone_normalized: string; label?: string | null }[]
+> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin) return [];
+  try {
+    const res = await plugin.getIgnoreList();
+    return res?.numbers || [];
+  } catch {
+    return [];
   }
 }
 

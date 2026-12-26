@@ -189,17 +189,7 @@ def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
         del_resp = client.delete("/api/ignore-list/by-phone", params={"phone": "9800022222"})
         assert del_resp.status_code == 204
 
-        # Verify ignored number is skipped when auto_save=true
-        skip_resp = client.post(
-            "/api/ai/analyze-audio",
-            data={"phone": "+91 98000 11111", "auto_save": "true"},
-            files={"audio": ("call.m4a", b"FAKEAUDIO", "audio/m4a")},
-        )
-        assert skip_resp.status_code == 200
-        assert skip_resp.json()["is_business_call"] is False
-        assert "Ignore List" in skip_resp.json()["skipped_reason"]
-
-        # Mock Gemini analysis for non-ignored business call
+        # Mock Gemini analysis for business call
         orig_fn = ai_calls._run_gemini_audio_analysis
 
         def fake_gemini(**_kwargs):

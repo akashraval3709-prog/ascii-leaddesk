@@ -253,6 +253,25 @@ public class CallWatcherPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getIgnoreList(PluginCall call) {
+        JSArray arr = new JSArray();
+        JSONObject map = CallStore.getIgnoreMap(getContext());
+        java.util.Iterator<String> keys = map.keys();
+        while (keys.hasNext()) {
+            String norm = keys.next();
+            String label = map.optString(norm, norm);
+            JSObject row = new JSObject();
+            row.put("phone", label != null && label.replaceAll("\\D+", "").length() >= 7 ? label : norm);
+            row.put("phone_normalized", norm);
+            row.put("label", label);
+            arr.put(row);
+        }
+        JSObject res = new JSObject();
+        res.put("numbers", arr);
+        call.resolve(res);
+    }
+
+    @PluginMethod
     public void syncClientPhones(PluginCall call) {
         JSArray clients = call.getArray("clients");
         CallStore.replaceClients(getContext(), clients);

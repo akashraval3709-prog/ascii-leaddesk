@@ -19,6 +19,7 @@ import {
   LatestAppVersionInfo,
   loadCachedLeads,
   logLeadCall,
+  mergeNativeIgnoreList,
   syncPendingMutations,
   updateLead,
 } from "./api/client";
@@ -35,6 +36,7 @@ import { StatusFilterValue, StatusPills } from "./components/StatusPills";
 import { TopBar } from "./components/TopBar";
 import {
   consumePendingVoicePrompt,
+  getAndroidIgnoreList,
   getNativeAppVersion,
   getNativeWatcherStatus,
   importAndroidContacts,
@@ -145,7 +147,9 @@ export default function App() {
         }
       }
       try {
-        const list = await fetchIgnoreList();
+        const nativeRows = await getAndroidIgnoreList();
+        const list =
+          nativeRows.length > 0 ? await mergeNativeIgnoreList(nativeRows) : await fetchIgnoreList();
         await syncIgnoreListToAndroid(list);
       } catch {
         // ignore offline

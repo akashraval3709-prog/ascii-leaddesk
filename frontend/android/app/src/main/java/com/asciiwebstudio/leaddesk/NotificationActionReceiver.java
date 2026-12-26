@@ -38,29 +38,6 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             String phone = intent.getStringExtra("phone");
             if (phone != null && !phone.isEmpty()) {
                 CallStore.addIgnoredNumber(context, phone, phone);
-                final PendingResult pending = goAsync();
-                Executors.newSingleThreadExecutor().execute(() -> {
-                    try {
-                        String endpoint = CallStore.getBackendUrl(context) + "/api/ignore-list";
-                        HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
-                        conn.setRequestMethod("POST");
-                        conn.setDoOutput(true);
-                        conn.setConnectTimeout(15000);
-                        conn.setReadTimeout(15000);
-                        conn.setRequestProperty("Content-Type", "application/json");
-                        JSONObject body = new JSONObject();
-                        body.put("phone", phone);
-                        body.put("source", "notification");
-                        try (OutputStream os = conn.getOutputStream()) {
-                            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-                        }
-                        conn.getResponseCode();
-                        conn.disconnect();
-                    } catch (Exception ignored) {
-                    } finally {
-                        pending.finish();
-                    }
-                });
             }
             return;
         }
