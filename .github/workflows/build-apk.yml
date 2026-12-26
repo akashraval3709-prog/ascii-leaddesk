@@ -5,8 +5,8 @@ on:
     branches:
       - main
     paths:
-      - "frontend/**"
-      - ".github/workflows/build-apk.yml"
+      - "frontend/android/**"
+      - "frontend/capacitor.config.json"
   workflow_dispatch:
 
 permissions:
