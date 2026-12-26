@@ -19,6 +19,24 @@ export interface ImportedContactItem {
   label: string;
 }
 
+export interface RecentRecordingItem {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  lastModifiedMs: number;
+  guessedPhone: string;
+}
+
+export interface ApkInstallResult {
+  started?: boolean;
+  installed?: boolean;
+  failed?: boolean;
+  status?: number;
+  signatureMismatch?: boolean;
+  errorMessage?: string;
+  needsInstallPermission?: boolean;
+}
+
 interface CallWatcherPlugin {
   getStatus: () => Promise<NativeCallWatcherStatus>;
   requestPermissions: () => Promise<NativeCallWatcherStatus>;
@@ -29,7 +47,19 @@ interface CallWatcherPlugin {
   syncClientPhones: (opts: { clients: { id: number; business_name: string; phone: string }[] }) => Promise<void>;
   setRecordingFolder: (opts: { path: string }) => Promise<{ path: string; fileCount: number }>;
   setBackendBaseUrl: (opts: { url: string }) => Promise<void>;
-  getPendingVoicePrompt: () => Promise<{ phone?: string; leadId?: number } | null>;
+  getPendingVoicePrompt: () => Promise<{ phone?: string; leadId?: number; filePath?: string } | null>;
+  listRecentRecordings: (opts: { limit: number }) => Promise<{ recordings: RecentRecordingItem[] }>;
+  readRecordingFile: (opts: { path: string }) => Promise<{
+    base64: string;
+    name: string;
+    sizeBytes: number;
+    mimeType: string;
+  }>;
+  processRecordingInBackground: (opts: {
+    path: string;
+    phone?: string;
+    durationSeconds?: number;
+  }) => Promise<{ started: boolean }>;
   diagnoseLastCall: () => Promise<{
     detectedAudioCount?: number;
     number?: string;
@@ -40,10 +70,7 @@ interface CallWatcherPlugin {
   }>;
   sendTestNotification: () => Promise<void>;
   getAppVersion: () => Promise<{ versionCode: number; versionName: string }>;
-  downloadAndInstallApk: (opts: { url: string }) => Promise<{
-    started?: boolean;
-    needsInstallPermission?: boolean;
-  }>;
+  downloadAndInstallApk: (opts: { url: string }) => Promise<ApkInstallResult>;
 }
 
 declare global {
@@ -163,7 +190,11 @@ export async function setNativeBackendUrl(url: string): Promise<void> {
   }
 }
 
-export async function consumePendingVoicePrompt(): Promise<{ phone?: string; leadId?: number } | null> {
+export async function consumePendingVoicePrompt(): Promise<{
+  phone?: string;
+  leadId?: number;
+  filePath?: string;
+} | null> {
   const plugin = getCallWatcherPlugin();
   if (!plugin) return null;
   try {
@@ -171,6 +202,63 @@ export async function consumePendingVoicePrompt(): Promise<{ phone?: string; lea
   } catch {
     return null;
   }
+}
+
+export async function listRecentPhoneRecordings(limit = 25): Promise<RecentRecordingItem[]> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin || !plugin.listRecentRecordings) return [];
+  try {
+    const res = await plugin.listRecentRecordings({ limit });
+    return res?.recordings || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function readPhoneRecordingAsBlob(path: string): Promise<{
+  blob: Blob;
+  name: string;
+  sizeBytes: number;
+} | { largeFile: true; sizeBytes: number }> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin || !plugin.readRecordingFile) {
+    throw new Error("Native recording reader unavailable; please update APK.");
+  }
+  try {
+    const res = await plugin.readRecordingFile({ path });
+    const bin = atob(res.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return {
+      blob: new Blob([bytes], { type: res.mimeType || "audio/mp4" }),
+      name: res.name,
+      sizeBytes: res.sizeBytes,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes("LARGE_FILE:")) {
+      const sz = Number(msg.split("LARGE_FILE:")[1]) || 0;
+      return { largeFile: true, sizeBytes: sz };
+    }
+    throw err;
+  }
+}
+
+export async function processPhoneRecordingBackground(params: {
+  path: string;
+  phone?: string;
+  durationSeconds?: number;
+}): Promise<boolean> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin || !plugin.processRecordingInBackground) return false;
+  const res = await plugin.processRecordingInBackground({
+    path: params.path,
+    phone: params.phone || "",
+    durationSeconds: params.durationSeconds || 0,
+  });
+  return Boolean(res?.started);
 }
 
 export async function diagnoseNativeLastCall() {
@@ -195,9 +283,7 @@ export async function getNativeAppVersion(): Promise<{ versionCode: number; vers
   }
 }
 
-export async function installNativeApkUpdate(
-  url: string
-): Promise<{ started?: boolean; needsInstallPermission?: boolean } | null> {
+export async function installNativeApkUpdate(url: string): Promise<ApkInstallResult | null> {
   const plugin = getCallWatcherPlugin();
   if (!plugin) return null;
   return await plugin.downloadAndInstallApk({ url });

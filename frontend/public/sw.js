@@ -1,4 +1,4 @@
-const CACHE_NAME = "ascii-leaddesk-shell-v1";
+const CACHE_NAME = "ascii-leaddesk-shell-v2";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -39,10 +39,10 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation requests: network-first with cached index fallback
+  // Navigation requests: network-first with no-store so live WebView always loads latest UI
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-store" })
         .then((response) => {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put("./index.html", copy));

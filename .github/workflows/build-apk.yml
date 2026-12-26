@@ -35,6 +35,7 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: android-debug-keystore-v1
+          restore-keys: android-debug-keystore-
 
       - name: Accept Android SDK licenses
         run: |
@@ -70,6 +71,12 @@ jobs:
       - name: Build Debug APK
         working-directory: frontend/android
         run: ./gradlew assembleDebug --no-daemon
+
+      - name: Log signing certificate SHA-256 fingerprint
+        run: |
+          if [ -f ~/.android/debug.keystore ]; then
+            keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA256|Valid" || true
+          fi
 
       - name: Prepare APK and version.json
         run: |

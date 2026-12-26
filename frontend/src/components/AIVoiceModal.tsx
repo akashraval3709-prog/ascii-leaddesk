@@ -3,12 +3,20 @@ import {
   AlertTriangle,
   FileAudio,
   Mic,
+  RefreshCw,
   Sparkles,
   Square,
   Upload,
   X,
 } from "lucide-react";
 import { analyzeAudioWithAI } from "../api/client";
+import {
+  isAndroidNativeApp,
+  listRecentPhoneRecordings,
+  processPhoneRecordingBackground,
+  readPhoneRecordingAsBlob,
+  RecentRecordingItem,
+} from "../native/callWatcher";
 import {
   AIExtractionResult,
   CALL_OUTCOMES,
@@ -29,6 +37,8 @@ interface AIVoiceModalProps {
   isOpen: boolean;
   targetLead?: Lead | null;
   initialPhone?: string | null;
+  initialMode?: "voice_note" | "recording";
+  initialFilePath?: string | null;
   onClose: () => void;
   onSaveExtracted: (params: {
     matchedLeadId?: number | null;
@@ -41,10 +51,12 @@ export function AIVoiceModal({
   isOpen,
   targetLead,
   initialPhone,
+  initialMode = "voice_note",
+  initialFilePath = null,
   onClose,
   onSaveExtracted,
 }: AIVoiceModalProps) {
-  const [mode, setMode] = useState<"voice_note" | "recording">("voice_note");
+  const [mode, setMode] = useState<"voice_note" | "recording">(initialMode);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
@@ -55,6 +67,12 @@ export function AIVoiceModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<AIExtractionResult | null>(null);
+  const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
+
+  const isAndroid = isAndroidNativeApp();
+  const [recentRecordings, setRecentRecordings] = useState<RecentRecordingItem[]>([]);
+  const [loadingRecs, setLoadingRecs] = useState(false);
+  const [bgStartedMsg, setBgStartedMsg] = useState<string | null>(null);
 
   // Editable preview fields
   const [businessName, setBusinessName] = useState("");
@@ -77,8 +95,11 @@ export function AIVoiceModal({
       stopMediaStreams();
       return;
     }
+    setMode(initialFilePath ? "recording" : initialMode);
     setError(null);
     setExtracted(null);
+    setManualFallbackOpen(false);
+    setBgStartedMsg(null);
     setAudioBlob(null);
     setRecordSeconds(0);
     setIsRecording(false);
@@ -91,7 +112,57 @@ export function AIVoiceModal({
     setCallNote("");
     setNextFollowUpLocal(toLocalDateTimeInputValue(targetLead?.next_follow_up_at));
     setTranscript("");
-  }, [isOpen, targetLead, initialPhone]);
+
+    if (isAndroid) {
+      refreshRecentRecordings();
+    }
+    if (initialFilePath && isAndroid) {
+      loadNativeRecording(initialFilePath, initialPhone || "");
+    }
+  }, [isOpen, targetLead, initialPhone, initialMode, initialFilePath, isAndroid]);
+
+  async function refreshRecentRecordings() {
+    if (!isAndroid) return;
+    setLoadingRecs(true);
+    try {
+      const items = await listRecentPhoneRecordings(20);
+      setRecentRecordings(items);
+    } finally {
+      setLoadingRecs(false);
+    }
+  }
+
+  async function loadNativeRecording(path: string, guessedPhone: string, autoRun = false) {
+    setError(null);
+    setBgStartedMsg(null);
+    setExtracted(null);
+    setManualFallbackOpen(false);
+    if (guessedPhone && !phone) {
+      setPhone(guessedPhone);
+    }
+    try {
+      const loaded = await readPhoneRecordingAsBlob(path);
+      if ("largeFile" in loaded) {
+        const started = await processPhoneRecordingBackground({
+          path,
+          phone: guessedPhone || phone || "",
+        });
+        if (started) {
+          setBgStartedMsg(
+            `Large recording (${(loaded.sizeBytes / (1024 * 1024)).toFixed(1)} MB) started uploading in the background notification. LeadDesk will save it automatically when Gemini finishes.`
+          );
+        }
+        return;
+      }
+      setAudioBlob(loaded.blob);
+      setAudioFilename(loaded.name);
+      if (autoRun) {
+        await runAnalyzeOnBlob(loaded.blob, loaded.name, guessedPhone || phone || null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load phone recording.");
+    }
+  }
 
   function stopMediaStreams() {
     if (timerRef.current) {
@@ -180,18 +251,16 @@ export function AIVoiceModal({
     setAudioFilename(file.name);
   }
 
-  async function handleAnalyze() {
-    if (!audioBlob) {
-      setError("Please record a voice note or select an audio file first.");
-      return;
-    }
+  async function runAnalyzeOnBlob(blobToUse: Blob, nameToUse: string, phoneOverride?: string | null) {
     setError(null);
+    setBgStartedMsg(null);
     setAnalyzing(true);
+    setAnalyzeStatus("Uploading audio...");
     try {
       const res = await analyzeAudioWithAI({
-        audio: audioBlob,
-        filename: audioFilename,
-        phone: targetLead?.phone || phone || initialPhone || null,
+        audio: blobToUse,
+        filename: nameToUse,
+        phone: targetLead?.phone || phoneOverride || phone || initialPhone || null,
         leadId: targetLead?.id || null,
         durationSeconds: recordSeconds || null,
         mode,
@@ -199,9 +268,10 @@ export function AIVoiceModal({
         onProgress: (txt) => setAnalyzeStatus(txt),
       });
       setExtracted(res);
+      setManualFallbackOpen(false);
       setBusinessName(res.business_name || targetLead?.business_name || "");
       setContactPerson(res.contact_person || targetLead?.contact_person || "");
-      setPhone(res.phone || targetLead?.phone || initialPhone || "");
+      setPhone(res.phone || targetLead?.phone || phoneOverride || initialPhone || phone || "");
       setStatus(res.status || "Follow-Up");
       setOutcome(res.call_outcome || "Connected");
       setSummary(res.summary || "");
@@ -213,6 +283,14 @@ export function AIVoiceModal({
     } finally {
       setAnalyzing(false);
     }
+  }
+
+  async function handleAnalyze() {
+    if (!audioBlob) {
+      setError("Please record a voice note or select an audio file first.");
+      return;
+    }
+    await runAnalyzeOnBlob(audioBlob, audioFilename);
   }
 
   async function handleSaveForm(e: React.FormEvent) {
@@ -335,8 +413,40 @@ export function AIVoiceModal({
           </div>
 
           {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-medium text-red-700">
-              {error}
+            <div className="rounded-lg border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-700">
+              <div className="font-medium">{error}</div>
+              <div className="flex flex-wrap gap-2">
+                {audioBlob && !analyzing && (
+                  <button
+                    type="button"
+                    onClick={handleAnalyze}
+                    className="inline-flex h-8 items-center gap-1 rounded-md bg-red-700 px-3 text-[11px] font-semibold text-white hover:bg-red-800 cursor-pointer"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Retry AI</span>
+                  </button>
+                )}
+                {!extracted && !manualFallbackOpen && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualFallbackOpen(true);
+                      if (!callNote && audioFilename) {
+                        setCallNote(`Call recording: ${audioFilename}`);
+                      }
+                    }}
+                    className="inline-flex h-8 items-center gap-1 rounded-md border border-red-300 bg-white px-3 text-[11px] font-semibold text-red-800 hover:bg-red-100 cursor-pointer"
+                  >
+                    <span>Fill &amp; Save Manually</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {bgStartedMsg && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs font-medium text-emerald-800">
+              {bgStartedMsg}
             </div>
           )}
 
@@ -377,25 +487,93 @@ export function AIVoiceModal({
               )}
             </div>
           ) : (
-            <label className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-5 text-center hover:border-slate-400 cursor-pointer">
-              <Upload className="h-6 w-6 text-slate-500" />
-              <span className="mt-2 text-xs font-semibold text-slate-800">
-                {audioBlob ? audioFilename : "Select call recording (.awb, .m4a, .mp3, .aac, .ogg, .wav)"}
-              </span>
-              <span className="mt-0.5 text-[11px] text-slate-500">
-                From Oppo / Samsung / OnePlus Recordings folder (max 100 MB, any call length)
-              </span>
-              <input
-                type="file"
-                accept="audio/*,.awb,.amr,.3gp,.m4a,.mp3,.wav,.aac,.ogg,.webm"
-                onChange={handleFileSelected}
-                className="hidden"
-              />
-            </label>
+            <div className="space-y-3">
+              <label className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-4 text-center hover:border-slate-400 cursor-pointer">
+                <Upload className="h-6 w-6 text-slate-500" />
+                <span className="mt-2 text-xs font-semibold text-slate-800">
+                  {audioBlob
+                    ? `${audioFilename} (${Math.max(1, Math.round(audioBlob.size / 1024))} KB)`
+                    : "Browse & Pick Any Recording (.awb, .m4a, .mp3, .aac, .ogg, .wav)"}
+                </span>
+                <span className="mt-0.5 text-[11px] text-slate-500">
+                  Backup for missed or failed calls (up to 100 MB, any duration)
+                </span>
+                <input
+                  type="file"
+                  accept="audio/*,.awb,.amr,.3gp,.m4a,.mp3,.wav,.aac,.ogg,.webm"
+                  onChange={handleFileSelected}
+                  className="hidden"
+                />
+              </label>
+
+              {isAndroid && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800">
+                      Recent Phone Recordings ({recentRecordings.length})
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingRecs}
+                      onClick={refreshRecentRecordings}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingRecs ? "animate-spin" : ""}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+
+                  {recentRecordings.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">
+                      {loadingRecs
+                        ? "Scanning phone recordings..."
+                        : "No recordings detected yet. Ensure All Files permission & Recording Folder are set in App Sync, or tap Browse above."}
+                    </p>
+                  ) : (
+                    <ul className="max-h-48 divide-y divide-slate-200 overflow-y-auto rounded-lg border border-slate-200 bg-white">
+                      {recentRecordings.map((rec) => {
+                        const kb = Math.max(1, Math.round(rec.sizeBytes / 1024));
+                        const sizeLabel =
+                          kb >= 1024 ? `${(rec.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${kb} KB`;
+                        const dtLabel = new Date(rec.lastModifiedMs).toLocaleString(undefined, {
+                          month: "short",
+                          day: "numeric",
+                          hour: "numeric",
+                          minute: "2-digit",
+                        });
+                        return (
+                          <li
+                            key={rec.path}
+                            className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-slate-800">{rec.name}</div>
+                              <div className="truncate text-[11px] text-slate-500">
+                                {sizeLabel} · {dtLabel}
+                                {rec.guessedPhone ? ` · ${rec.guessedPhone}` : ""}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={analyzing}
+                              onClick={() => loadNativeRecording(rec.path, rec.guessedPhone, true)}
+                              className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md bg-slate-900 px-2.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              <span>Process</span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           {/* Analyze CTA */}
-          {audioBlob && !isRecording && !extracted && (
+          {audioBlob && !isRecording && !extracted && !manualFallbackOpen && (
             <button
               type="button"
               disabled={analyzing}
@@ -407,10 +585,10 @@ export function AIVoiceModal({
             </button>
           )}
 
-          {/* Extracted Preview Form */}
-          {extracted && (
+          {/* Extracted Preview Form (also shown for Manual Backup Save) */}
+          {(extracted || manualFallbackOpen) && (
             <form id="ai-save-form" onSubmit={handleSaveForm} className="space-y-3.5 border-t border-slate-200 pt-4">
-              {!extracted.is_business_call && (
+              {extracted && !extracted.is_business_call && (
                 <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
                   <span>
@@ -419,7 +597,7 @@ export function AIVoiceModal({
                 </div>
               )}
 
-              {extracted.matched_lead && (
+              {extracted?.matched_lead && (
                 <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
                   Matched existing lead: <strong>{extracted.matched_lead.business_name}</strong> — will append to its Call History!
                 </div>
@@ -559,7 +737,7 @@ export function AIVoiceModal({
           )}
         </div>
 
-        {extracted && (
+        {(extracted || manualFallbackOpen) && (
           <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50/80 px-4 py-3 sm:px-5 pb-safe">
             <button
               type="button"

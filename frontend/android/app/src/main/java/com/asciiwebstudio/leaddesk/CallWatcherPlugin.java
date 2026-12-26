@@ -2,9 +2,13 @@ package com.asciiwebstudio.leaddesk;
 
 import android.Manifest;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
@@ -13,6 +17,7 @@ import android.os.Environment;
 import android.provider.CallLog;
 import android.provider.ContactsContract;
 import android.provider.Settings;
+import android.util.Base64;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -30,9 +35,12 @@ import com.getcapacitor.annotation.PermissionCallback;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -305,7 +313,158 @@ public class CallWatcherPlugin extends Plugin {
         JSObject out = new JSObject();
         if (pending.has("phone")) out.put("phone", pending.optString("phone"));
         if (pending.has("leadId")) out.put("leadId", pending.optInt("leadId"));
+        if (pending.has("filePath")) out.put("filePath", pending.optString("filePath"));
         call.resolve(out);
+    }
+
+    @PluginMethod
+    public void listRecentRecordings(PluginCall call) {
+        int limit = call.getInt("limit", 25);
+        List<File> files = CallStore.listRecentAudioFiles(getContext(), Math.max(1, Math.min(50, limit)));
+
+        // Load recent CallLog entries to match recording timestamps to caller numbers
+        List<long[]> recentCalls = new ArrayList<>();
+        List<String> recentNumbers = new ArrayList<>();
+        if (hasPerm(Manifest.permission.READ_CALL_LOG)) {
+            Cursor c = null;
+            try {
+                c = getContext().getContentResolver().query(
+                        CallLog.Calls.CONTENT_URI,
+                        new String[]{CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.DURATION},
+                        null,
+                        null,
+                        CallLog.Calls.DATE + " DESC"
+                );
+                int count = 0;
+                while (c != null && c.moveToNext() && count < 100) {
+                    count++;
+                    String num = c.getString(0);
+                    long startMs = c.getLong(1);
+                    long durMs = c.getLong(2) * 1000L;
+                    if (num != null && !num.trim().isEmpty()) {
+                        recentCalls.add(new long[]{startMs, startMs + durMs});
+                        recentNumbers.add(num.trim());
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) c.close();
+            }
+        }
+
+        JSArray arr = new JSArray();
+        for (File f : files) {
+            JSObject item = new JSObject();
+            item.put("path", f.getAbsolutePath());
+            item.put("name", f.getName());
+            item.put("sizeBytes", f.length());
+            long modMs = f.lastModified();
+            item.put("lastModifiedMs", modMs);
+
+            String guessedPhone = "";
+            String digits = f.getName().replaceAll("\\D+", "");
+            if (digits.length() >= 10 && digits.length() <= 13) {
+                guessedPhone = CallStore.normalizePhone(digits);
+            }
+            if (guessedPhone.isEmpty()) {
+                long bestDiff = 90_000L;
+                for (int i = 0; i < recentCalls.size(); i++) {
+                    long[] win = recentCalls.get(i);
+                    if (modMs >= win[0] - 15_000L && modMs <= win[1] + 90_000L) {
+                        long diff = Math.abs(modMs - win[1]);
+                        if (diff < bestDiff) {
+                            bestDiff = diff;
+                            guessedPhone = recentNumbers.get(i);
+                        }
+                    }
+                }
+            }
+            item.put("guessedPhone", guessedPhone);
+            arr.put(item);
+        }
+
+        JSObject out = new JSObject();
+        out.put("recordings", arr);
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void readRecordingFile(PluginCall call) {
+        String path = call.getString("path", "");
+        if (path == null || path.trim().isEmpty()) {
+            call.reject("Missing recording file path.");
+            return;
+        }
+        File file = new File(path);
+        if (!file.exists() || !file.isFile()) {
+            call.reject("Recording file not found on device.");
+            return;
+        }
+        long maxBytes = 25L * 1024L * 1024L;
+        if (file.length() > maxBytes) {
+            call.reject("LARGE_FILE:" + file.length());
+            return;
+        }
+
+        Executors.newSingleThreadExecutor().execute(() -> {
+            try (FileInputStream fis = new FileInputStream(file);
+                 ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[32_768];
+                int read;
+                while ((read = fis.read(buf)) != -1) {
+                    baos.write(buf, 0, read);
+                }
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                JSObject out = new JSObject();
+                out.put("base64", b64);
+                out.put("name", file.getName());
+                out.put("sizeBytes", file.length());
+                out.put("mimeType", guessAudioMime(file.getName()));
+                call.resolve(out);
+            } catch (Exception e) {
+                call.reject("Failed to read recording: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void processRecordingInBackground(PluginCall call) {
+        String path = call.getString("path", "");
+        String phone = call.getString("phone", "");
+        int duration = call.getInt("durationSeconds", 0);
+        if (path == null || path.trim().isEmpty()) {
+            call.reject("Missing file path.");
+            return;
+        }
+        File f = new File(path);
+        if (!f.exists() || !f.isFile()) {
+            call.reject("Recording file not found on device.");
+            return;
+        }
+        Intent svc = new Intent(getContext(), CallUploadService.class);
+        svc.putExtra("phone", phone != null ? phone : "");
+        svc.putExtra("durationSeconds", duration);
+        svc.putExtra("filePath", f.getAbsolutePath());
+        svc.putExtra("leadId", -1);
+        svc.putExtra("notifId", (int) (System.currentTimeMillis() & 0xffff));
+        ContextCompat.startForegroundService(getContext(), svc);
+        JSObject out = new JSObject();
+        out.put("started", true);
+        call.resolve(out);
+    }
+
+    private static String guessAudioMime(String name) {
+        String lower = name == null ? "" : name.toLowerCase();
+        if (lower.endsWith(".awb")) return "audio/amr-wb";
+        if (lower.endsWith(".amr")) return "audio/amr";
+        if (lower.endsWith(".3gp")) return "audio/3gpp";
+        if (lower.endsWith(".mp3")) return "audio/mp3";
+        if (lower.endsWith(".m4a")) return "audio/m4a";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".ogg")) return "audio/ogg";
+        if (lower.endsWith(".aac")) return "audio/aac";
+        if (lower.endsWith(".opus")) return "audio/opus";
+        return "audio/mp4";
     }
 
     @PluginMethod
@@ -430,27 +589,115 @@ public class CallWatcherPlugin extends Plugin {
                 }
 
                 File outFile = new File(getContext().getCacheDir(), "ascii-leaddesk-update.apk");
-                try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(outFile)) {
+                File tmpFile = new File(getContext().getCacheDir(), "ascii-leaddesk-update.apk.tmp");
+                if (tmpFile.exists()) tmpFile.delete();
+                if (outFile.exists()) outFile.delete();
+
+                try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmpFile)) {
                     byte[] buf = new byte[16384];
                     int read;
                     while ((read = is.read(buf)) != -1) {
                         fos.write(buf, 0, read);
                     }
                 }
+                if (tmpFile.length() < 500_000L || !tmpFile.renameTo(outFile)) {
+                    call.reject("Downloaded APK file is incomplete (" + tmpFile.length() + " bytes).");
+                    return;
+                }
 
-                Uri contentUri = FileProvider.getUriForFile(
-                        getContext(),
-                        getContext().getPackageName() + ".fileprovider",
-                        outFile
-                );
-                Intent installIntent = new Intent(Intent.ACTION_VIEW);
-                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
-                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(installIntent);
+                // Use PackageInstaller.Session so we receive exact Android failure codes (e.g. signature mismatch)
+                try {
+                    PackageInstaller installer = getContext().getPackageManager().getPackageInstaller();
+                    PackageInstaller.SessionParams params =
+                            new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                    int sessionId = installer.createSession(params);
+                    PackageInstaller.Session session = null;
+                    try {
+                        session = installer.openSession(sessionId);
+                        try (FileInputStream fis = new FileInputStream(outFile);
+                             OutputStream sos = session.openWrite("ascii-leaddesk-update", 0, outFile.length())) {
+                            byte[] buf = new byte[32768];
+                            int r;
+                            while ((r = fis.read(buf)) != -1) {
+                                sos.write(buf, 0, r);
+                            }
+                            session.fsync(sos);
+                        }
 
-                JSObject res = new JSObject();
-                res.put("started", true);
-                call.resolve(res);
+                        final String action = getContext().getPackageName() + ".ACTION_APK_INSTALL_RESULT_" + sessionId;
+                        final BroadcastReceiver installReceiver = new BroadcastReceiver() {
+                            @Override
+                            public void onReceive(Context context, Intent intent) {
+                                int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                                    Intent confirmIntent = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                                    if (confirmIntent != null) {
+                                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        context.startActivity(confirmIntent);
+                                    }
+                                    return;
+                                }
+                                try {
+                                    getContext().unregisterReceiver(this);
+                                } catch (Exception ignored) {}
+
+                                if (status == PackageInstaller.STATUS_SUCCESS) {
+                                    JSObject res = new JSObject();
+                                    res.put("started", true);
+                                    res.put("installed", true);
+                                    call.resolve(res);
+                                } else {
+                                    String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                                    boolean sigMismatch = status == PackageInstaller.STATUS_FAILURE_CONFLICT
+                                            || (msg != null && (msg.contains("INCOMPATIBLE") || msg.contains("SIGNATURES")));
+                                    JSObject res = new JSObject();
+                                    res.put("failed", true);
+                                    res.put("status", status);
+                                    res.put("signatureMismatch", sigMismatch);
+                                    res.put("errorMessage", msg != null ? msg : "Install failed (code " + status + ")");
+                                    call.resolve(res);
+                                }
+                            }
+                        };
+
+                        IntentFilter filter = new IntentFilter(action);
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            getContext().registerReceiver(installReceiver, filter, Context.RECEIVER_EXPORTED);
+                        } else {
+                            getContext().registerReceiver(installReceiver, filter);
+                        }
+
+                        Intent callbackIntent = new Intent(action);
+                        callbackIntent.setPackage(getContext().getPackageName());
+                        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            flags |= PendingIntent.FLAG_MUTABLE;
+                        }
+                        PendingIntent pi = PendingIntent.getBroadcast(getContext(), sessionId, callbackIntent, flags);
+                        session.commit(pi.getIntentSender());
+                        session.close();
+                    } catch (Exception commitErr) {
+                        if (session != null) {
+                            try { session.abandon(); } catch (Exception ignored) {}
+                        }
+                        throw commitErr;
+                    }
+                } catch (Exception sessionErr) {
+                    // Fallback to standard PackageInstaller viewer
+                    Uri contentUri = FileProvider.getUriForFile(
+                            getContext(),
+                            getContext().getPackageName() + ".fileprovider",
+                            outFile
+                    );
+                    Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                    installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                    installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(installIntent);
+
+                    JSObject res = new JSObject();
+                    res.put("started", true);
+                    call.resolve(res);
+                }
             } catch (Exception e) {
                 call.reject("Update download failed: " + e.getMessage());
             } finally {

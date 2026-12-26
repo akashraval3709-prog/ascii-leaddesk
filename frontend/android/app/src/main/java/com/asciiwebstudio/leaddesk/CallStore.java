@@ -27,6 +27,7 @@ public final class CallStore {
     private static final String KEY_LAST_STATE = "last_phone_state";
     private static final String KEY_PENDING_VOICE_PHONE = "pending_voice_phone";
     private static final String KEY_PENDING_VOICE_LEAD_ID = "pending_voice_lead_id";
+    private static final String KEY_PENDING_VOICE_FILE = "pending_voice_file";
 
     public static final String DEFAULT_BACKEND_URL = "https://ascii-leaddesk-api.onrender.com";
 
@@ -89,9 +90,14 @@ public final class CallStore {
     }
 
     public static void setPendingVoicePrompt(Context ctx, String phone, int leadId) {
+        setPendingVoicePrompt(ctx, phone, leadId, null);
+    }
+
+    public static void setPendingVoicePrompt(Context ctx, String phone, int leadId, String filePath) {
         prefs(ctx).edit()
                 .putString(KEY_PENDING_VOICE_PHONE, phone == null ? "" : phone)
                 .putInt(KEY_PENDING_VOICE_LEAD_ID, leadId)
+                .putString(KEY_PENDING_VOICE_FILE, filePath == null ? "" : filePath)
                 .apply();
     }
 
@@ -99,14 +105,20 @@ public final class CallStore {
         SharedPreferences p = prefs(ctx);
         String phone = p.getString(KEY_PENDING_VOICE_PHONE, "");
         int leadId = p.getInt(KEY_PENDING_VOICE_LEAD_ID, -1);
-        if ((phone == null || phone.isEmpty()) && leadId <= 0) {
+        String filePath = p.getString(KEY_PENDING_VOICE_FILE, "");
+        if ((phone == null || phone.isEmpty()) && leadId <= 0 && (filePath == null || filePath.isEmpty())) {
             return null;
         }
-        p.edit().remove(KEY_PENDING_VOICE_PHONE).remove(KEY_PENDING_VOICE_LEAD_ID).apply();
+        p.edit()
+                .remove(KEY_PENDING_VOICE_PHONE)
+                .remove(KEY_PENDING_VOICE_LEAD_ID)
+                .remove(KEY_PENDING_VOICE_FILE)
+                .apply();
         JSONObject obj = new JSONObject();
         try {
             if (phone != null && !phone.isEmpty()) obj.put("phone", phone);
             if (leadId > 0) obj.put("leadId", leadId);
+            if (filePath != null && !filePath.isEmpty()) obj.put("filePath", filePath);
         } catch (Exception ignored) {}
         return obj;
     }
@@ -236,21 +248,32 @@ public final class CallStore {
         }
     }
 
-    public static int countAudioFiles(Context ctx) {
+    public static List<File> listRecentAudioFiles(Context ctx, int limit) {
         List<File> found = new ArrayList<>();
         Set<String> seen = new java.util.HashSet<>();
         for (File dir : getCandidateRecordingDirs(ctx)) {
             List<File> batch = new ArrayList<>();
             collectAudioFiles(dir, 0, batch);
             for (File f : batch) {
-                if (seen.add(f.getAbsolutePath())) found.add(f);
+                if (f.length() >= 1024 && seen.add(f.getAbsolutePath())) {
+                    found.add(f);
+                }
             }
         }
-        // Fallback: count call-recording-like files from MediaStore (.awb/.amr or path containing recording/call)
         for (File f : queryMediaStoreRecordings(ctx, 0L, Long.MAX_VALUE)) {
-            if (seen.add(f.getAbsolutePath())) found.add(f);
+            if (f.length() >= 1024 && seen.add(f.getAbsolutePath())) {
+                found.add(f);
+            }
         }
-        return found.size();
+        found.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        if (found.size() > limit) {
+            return new ArrayList<>(found.subList(0, limit));
+        }
+        return found;
+    }
+
+    public static int countAudioFiles(Context ctx) {
+        return listRecentAudioFiles(ctx, 500).size();
     }
 
     public static boolean isAudioFile(String name) {

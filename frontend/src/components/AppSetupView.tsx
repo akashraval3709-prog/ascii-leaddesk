@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FileAudio,
   FolderOpen,
   HardDrive,
   Plus,
@@ -20,6 +21,7 @@ import {
   fetchIgnoreList,
   fetchLatestAppVersion,
   fetchRecordingStats,
+  LatestAppVersionInfo,
   mergeNativeIgnoreList,
   purgeAllRecordings,
   removeIgnoredNumber,
@@ -30,7 +32,6 @@ import {
   getNativeAppVersion,
   getNativeWatcherStatus,
   importAndroidContacts,
-  installNativeApkUpdate,
   isAndroidNativeApp,
   NativeCallWatcherStatus,
   openNativeAllFilesSettings,
@@ -51,12 +52,16 @@ interface AppSetupViewProps {
   canInstallPwa: boolean;
   onInstallPwa: () => void;
   onRefreshLeads: () => Promise<void>;
+  onOpenRecordingPicker: () => void;
+  onOpenApkUpdateModal: (info: LatestAppVersionInfo) => void;
 }
 
 export function AppSetupView({
   canInstallPwa,
   onInstallPwa,
   onRefreshLeads,
+  onOpenRecordingPicker,
+  onOpenApkUpdateModal,
 }: AppSetupViewProps) {
   const [ignoreList, setIgnoreList] = useState<IgnoredNumber[]>([]);
   const [ignoreLoading, setIgnoreLoading] = useState(false);
@@ -444,22 +449,31 @@ export function AppSetupView({
             </button>
             <button
               type="button"
+              onClick={onOpenRecordingPicker}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+            >
+              <FileAudio className="h-3.5 w-3.5" />
+              <span>Process Missed / Failed Recording</span>
+            </button>
+            <button
+              type="button"
               disabled={updatingApk}
               onClick={async () => {
                 setUpdatingApk(true);
                 setDiagText(null);
                 try {
-                  const latest = await fetchLatestAppVersion();
-                  const curCode = localVersion?.versionCode ?? 1;
+                  const [latest, freshVer] = await Promise.all([
+                    fetchLatestAppVersion(),
+                    getNativeAppVersion(),
+                  ]);
+                  if (freshVer) setLocalVersion(freshVer);
+                  const curCode = freshVer?.versionCode ?? localVersion?.versionCode ?? 1;
                   if (latest.versionCode <= curCode) {
-                    setDiagText(`You are on the latest APK (v${localVersion?.versionName ?? "1.0"}).`);
+                    setDiagText(
+                      `You are already on the latest APK (v${freshVer?.versionName ?? localVersion?.versionName ?? "1.0"}). UI updates load automatically from web.`
+                    );
                   } else {
-                    const res = await installNativeApkUpdate(latest.apkUrl);
-                    if (res?.needsInstallPermission) {
-                      setDiagText("Allow 'Install unknown apps' in Settings, then tap Check App Update again.");
-                    } else {
-                      setDiagText(`Downloading update v${latest.versionName}...`);
-                    }
+                    onOpenApkUpdateModal(latest);
                   }
                 } catch (err) {
                   setDiagText(err instanceof Error ? err.message : "Update check failed.");

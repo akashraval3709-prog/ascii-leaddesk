@@ -76,12 +76,15 @@ export default function App() {
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiTargetLead, setAiTargetLead] = useState<Lead | null>(null);
   const [aiInitialPhone, setAiInitialPhone] = useState<string | null>(null);
+  const [aiInitialMode, setAiInitialMode] = useState<"voice_note" | "recording">("voice_note");
+  const [aiInitialFilePath, setAiInitialFilePath] = useState<string | null>(null);
 
   const [notificationsEnabled, setNotificationsEnabled] = useState(getNotificationsEnabled());
   const [toast, setToast] = useState<string | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [availableApkUpdate, setAvailableApkUpdate] = useState<LatestAppVersionInfo | null>(null);
   const [apkUpdateStatus, setApkUpdateStatus] = useState<string | null>(null);
+  const [apkSignatureMismatch, setApkSignatureMismatch] = useState(false);
   const [apkUpdating, setApkUpdating] = useState(false);
 
   const showToast = useCallback((msg: string) => {
@@ -155,27 +158,38 @@ export default function App() {
         // ignore offline
       }
       const pendingVoice = await consumePendingVoicePrompt();
-      if (pendingVoice && (pendingVoice.phone || pendingVoice.leadId)) {
+      if (pendingVoice && (pendingVoice.phone || pendingVoice.leadId || pendingVoice.filePath)) {
         const found = pendingVoice.leadId
           ? leads.find((l) => l.id === pendingVoice.leadId) || null
           : null;
         setAiTargetLead(found);
         setAiInitialPhone(pendingVoice.phone || null);
+        setAiInitialMode(pendingVoice.filePath ? "recording" : "voice_note");
+        setAiInitialFilePath(pendingVoice.filePath || null);
         setAiModalOpen(true);
       }
 
-      // Check for newer native Android APK update
-      try {
-        const [localVer, latestVer] = await Promise.all([
-          getNativeAppVersion(),
-          fetchLatestAppVersion(),
-        ]);
-        if (localVer && latestVer && latestVer.versionCode > localVer.versionCode) {
-          setAvailableApkUpdate(latestVer);
+      const checkApkUpdate = async () => {
+        try {
+          const [localVer, latestVer] = await Promise.all([
+            getNativeAppVersion(),
+            fetchLatestAppVersion(),
+          ]);
+          if (localVer && latestVer && latestVer.versionCode > localVer.versionCode) {
+            setAvailableApkUpdate(latestVer);
+          }
+        } catch {
+          // Ignore update check failure when offline
         }
-      } catch {
-        // Ignore update check failure when offline
-      }
+      };
+
+      await checkApkUpdate();
+      const onVis = () => {
+        if (document.visibilityState === "visible") {
+          checkApkUpdate();
+        }
+      };
+      document.addEventListener("visibilitychange", onVis);
     })();
   }, []);
 
@@ -429,6 +443,8 @@ export default function App() {
         onOpenAiVoice={() => {
           setAiTargetLead(null);
           setAiInitialPhone(null);
+          setAiInitialMode("voice_note");
+          setAiInitialFilePath(null);
           setAiModalOpen(true);
         }}
         dueCount={globalDueCount}
@@ -509,6 +525,18 @@ export default function App() {
             canInstallPwa={Boolean(installPrompt)}
             onInstallPwa={handleInstallPwa}
             onRefreshLeads={() => refreshLeads(false)}
+            onOpenRecordingPicker={() => {
+              setAiTargetLead(null);
+              setAiInitialPhone(null);
+              setAiInitialMode("recording");
+              setAiInitialFilePath(null);
+              setAiModalOpen(true);
+            }}
+            onOpenApkUpdateModal={(info) => {
+              setApkUpdateStatus(null);
+              setApkSignatureMismatch(false);
+              setAvailableApkUpdate(info);
+            }}
           />
         ) : activeTab === "export" ? (
           <ExportSettingsView
@@ -728,6 +756,8 @@ export default function App() {
                       onAiVoiceLog={(l) => {
                         setAiTargetLead(l);
                         setAiInitialPhone(l.phone);
+                        setAiInitialMode("voice_note");
+                        setAiInitialFilePath(null);
                         setAiModalOpen(true);
                       }}
                       onRecordingDeleted={() => refreshLeads(false)}
@@ -763,6 +793,8 @@ export default function App() {
             onAiVoiceLog={(l) => {
               setAiTargetLead(l);
               setAiInitialPhone(l.phone);
+              setAiInitialMode("voice_note");
+              setAiInitialFilePath(null);
               setAiModalOpen(true);
             }}
             onRecordingDeleted={() => refreshLeads(false)}
@@ -809,53 +841,69 @@ export default function App() {
         isOpen={aiModalOpen}
         targetLead={aiTargetLead}
         initialPhone={aiInitialPhone}
-        onClose={() => setAiModalOpen(false)}
+        initialMode={aiInitialMode}
+        initialFilePath={aiInitialFilePath}
+        onClose={() => {
+          setAiModalOpen(false);
+          setAiInitialFilePath(null);
+        }}
         onSaveExtracted={handleSaveAiExtracted}
       />
 
-      {/* In-App Android APK Update Popup */}
+      {/* Blocking Forced In-App Android APK Update Popup */}
       {availableApkUpdate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px]" />
-          <div className="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-3">
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-slate-900/75 backdrop-blur-[2px]" />
+          <div className="relative z-10 w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3">
             <div className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
-              Update Ready · v{availableApkUpdate.versionName}
+              Required Update · v{availableApkUpdate.versionName}
             </div>
             <h3 className="text-base font-semibold text-slate-900">
-              New ASCII LeadDesk Update Available
+              Update ASCII LeadDesk to Continue
             </h3>
             <p className="text-xs leading-relaxed text-slate-600">
               {availableApkUpdate.notes ||
-                "Includes improved call-recording detection and stability fixes. Install directly without deleting your app."}
+                "Includes required Android call-sync and updater improvements. Please install this update before continuing."}
             </p>
             {apkUpdateStatus && (
-              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                {apkUpdateStatus}
-              </p>
-            )}
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setAvailableApkUpdate(null)}
-                className="h-10 rounded-lg border border-slate-300 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  apkSignatureMismatch
+                    ? "border-red-200 bg-red-50 text-red-900"
+                    : "border-amber-200 bg-amber-50 text-amber-900"
+                }`}
               >
-                Later
-              </button>
+                {apkUpdateStatus}
+              </div>
+            )}
+            <div className="flex flex-col gap-2 pt-1">
               <button
                 type="button"
                 disabled={apkUpdating}
                 onClick={async () => {
                   setApkUpdating(true);
+                  setApkSignatureMismatch(false);
                   setApkUpdateStatus("Downloading update...");
                   try {
                     const res = await installNativeApkUpdate(availableApkUpdate.apkUrl);
                     if (res?.needsInstallPermission) {
                       setApkUpdateStatus(
-                        "Enable 'Allow from this source' in Android Settings, then tap Update Now again."
+                        "Allow 'Install unknown apps' in Android Settings, then tap Update Now again."
                       );
-                    } else {
+                    } else if (res?.failed) {
+                      setApkSignatureMismatch(Boolean(res.signatureMismatch));
+                      setApkUpdateStatus(
+                        res.signatureMismatch
+                          ? "Old APK signature conflict! Tap 'Download APK in Browser' below, uninstall current ASCII LeadDesk once, and install the new APK. Future updates will install automatically in 1 tap."
+                          : `Install failed: ${res.errorMessage || "App not installed."}`
+                      );
+                    } else if (res?.installed) {
                       setApkUpdateStatus(null);
                       setAvailableApkUpdate(null);
+                    } else {
+                      setApkUpdateStatus(
+                        "Installer opened — tap 'Update' on Android prompt. If Android says 'App not installed', uninstall the old app once and install via Browser link below."
+                      );
                     }
                   } catch (err) {
                     setApkUpdateStatus(
@@ -865,10 +913,18 @@ export default function App() {
                     setApkUpdating(false);
                   }
                 }}
-                className="h-10 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                className="h-11 w-full rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
                 {apkUpdating ? "Downloading..." : "Update Now"}
               </button>
+              <a
+                href={availableApkUpdate.apkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-10 w-full items-center justify-center rounded-xl border border-slate-300 bg-white px-4 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Download APK in Browser (Fallback)
+              </a>
             </div>
           </div>
         </div>

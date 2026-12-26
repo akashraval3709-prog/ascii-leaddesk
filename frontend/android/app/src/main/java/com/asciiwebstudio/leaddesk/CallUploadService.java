@@ -1,6 +1,7 @@
 package com.asciiwebstudio.leaddesk;
 
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -76,12 +77,12 @@ public class CallUploadService extends Service {
 
     private void uploadAndPollJob(String phone, int duration, String filePath, int leadId, int resultNotifId) {
         if (filePath == null || filePath.isEmpty()) {
-            notifyResult(resultNotifId, "LeadDesk Upload Failed", "No recording file path found.");
+            notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk Upload Failed", "No recording file path found.");
             return;
         }
         File file = new File(filePath);
         if (!file.exists()) {
-            notifyResult(resultNotifId, "LeadDesk Upload Failed", "Recording file no longer exists.");
+            notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk Upload Failed", "Recording file no longer exists.");
             return;
         }
 
@@ -150,7 +151,7 @@ public class CallUploadService extends Service {
                     jobId = obj.optLong("job_id", -1);
                     break;
                 } else {
-                    notifyResult(resultNotifId, "LeadDesk AI Error", extractDetail(respText, "Upload error (" + code + ")"));
+                    notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk AI Error", extractDetail(respText, "Upload error (" + code + ")"));
                     return;
                 }
             } catch (Exception e) {
@@ -158,7 +159,7 @@ public class CallUploadService extends Service {
                     try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
                     continue;
                 }
-                notifyResult(resultNotifId, "LeadDesk Upload Failed", e.getMessage() != null ? e.getMessage() : "Network error");
+                notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk Upload Failed", e.getMessage() != null ? e.getMessage() : "Network error");
                 return;
             } finally {
                 if (conn != null) conn.disconnect();
@@ -166,7 +167,7 @@ public class CallUploadService extends Service {
         }
 
         if (jobId <= 0) {
-            notifyResult(resultNotifId, "LeadDesk AI Error", "Could not start background AI job.");
+            notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk AI Error", "Could not start background AI job.");
             return;
         }
 
@@ -193,7 +194,7 @@ public class CallUploadService extends Service {
                 }
                 String body = readBody(pollConn, code >= 400);
                 if (code >= 400) {
-                    notifyResult(resultNotifId, "LeadDesk AI Error", extractDetail(body, "Job check failed (" + code + ")"));
+                    notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk AI Error", extractDetail(body, "Job check failed (" + code + ")"));
                     return;
                 }
                 JSONObject job = new JSONObject(body);
@@ -213,7 +214,7 @@ public class CallUploadService extends Service {
                     }
                     return;
                 } else if ("failed".equals(status)) {
-                    notifyResult(resultNotifId, "LeadDesk AI Error", job.optString("error_detail", "AI processing failed."));
+                    notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk AI Error", job.optString("error_detail", "AI processing failed."));
                     return;
                 }
             } catch (Exception ignored) {
@@ -223,7 +224,7 @@ public class CallUploadService extends Service {
             }
         }
 
-        notifyResult(resultNotifId, "LeadDesk AI Timeout", "Processing took too long; check LeadDesk app shortly.");
+        notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "LeadDesk AI Timeout", "Processing took too long; check LeadDesk app shortly.");
     }
 
     private static String readBody(HttpURLConnection conn, boolean isError) {
@@ -253,6 +254,29 @@ public class CallUploadService extends Service {
         out.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
         out.write(value.getBytes(StandardCharsets.UTF_8));
         out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void notifyErrorWithRetry(int id, String phone, int leadId, String filePath, String title, String text) {
+        CallStore.setPendingVoicePrompt(this, phone, leadId, filePath);
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(
+                this,
+                id + 500,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        String msg = text + " Tap to retry or save manually.";
+        NotificationCompat.Builder b = new NotificationCompat.Builder(this, CallReceiver.CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle(title)
+                .setContentText(msg)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(msg))
+                .setContentIntent(pi)
+                .setAutoCancel(true);
+        nm.notify(id, b.build());
     }
 
     private void notifyResult(int id, String title, String text) {
