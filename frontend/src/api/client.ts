@@ -734,3 +734,36 @@ export interface LatestAppVersionInfo {
 export async function fetchLatestAppVersion(): Promise<LatestAppVersionInfo> {
   return requestJson<LatestAppVersionInfo>("/api/app-version");
 }
+
+const LANG_PREF_KEY = "ascii_leaddesk_summary_lang";
+
+export function getPreferredSummaryLang(): "en" | "gu" {
+  try {
+    return localStorage.getItem(LANG_PREF_KEY) === "gu" ? "gu" : "en";
+  } catch {
+    return "en";
+  }
+}
+
+export function setPreferredSummaryLang(lang: "en" | "gu"): void {
+  try {
+    localStorage.setItem(LANG_PREF_KEY, lang);
+  } catch {
+    // ignore
+  }
+}
+
+export async function translateTexts(
+  texts: string[],
+  targetLang: "en" | "gu"
+): Promise<string[]> {
+  if (texts.length === 0) return [];
+  const res = await requestJson<{ target_lang: "en" | "gu"; translations: string[] }>(
+    "/api/ai/translate",
+    {
+      method: "POST",
+      body: JSON.stringify({ texts, target_lang: targetLang }),
+    }
+  );
+  return res.translations || texts;
+}

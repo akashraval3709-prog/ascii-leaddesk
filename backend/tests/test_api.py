@@ -189,8 +189,9 @@ def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
         del_resp = client.delete("/api/ignore-list/by-phone", params={"phone": "9800022222"})
         assert del_resp.status_code == 204
 
-        # Mock Gemini analysis for business call
+        # Mock Gemini analysis & translation
         orig_fn = ai_calls._run_gemini_audio_analysis
+        orig_tr = ai_calls._translate_texts_sync
 
         def fake_gemini(**_kwargs):
             return {
@@ -199,14 +200,21 @@ def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
                 "contact_person": "Mahesh",
                 "phone": "+91 97777 88888",
                 "summary": "Needs e-commerce cake ordering website. Budget 25k.",
+                "summary_gu": "ક્લાયન્ટને 25 હજારના બજેટમાં કેક ઓર્ડરિંગ વેબસાઈટ બનાવવી છે.",
                 "call_note": "Initial call; send portfolio & quote.",
+                "call_note_gu": "પહેલો કોલ; પોર્ટફોલિયો અને કોટેશન મોકલવું.",
                 "call_outcome": "Connected",
                 "status": "Interested",
                 "next_follow_up_iso": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
                 "transcript": "Client wants an online ordering website for Sunrise Bakery.",
+                "transcript_gu": "ક્લાયન્ટને સનરાઈઝ બેકરી માટે ઓનલાઈન ઓર્ડરિંગ વેબસાઈટ જોઈએ છે.",
             }
 
+        def fake_translate(texts, target_lang):
+            return [f"[{target_lang}] {t}" for t in texts]
+
         ai_calls._run_gemini_audio_analysis = fake_gemini
+        ai_calls._translate_texts_sync = fake_translate
         try:
             ai_resp = client.post(
                 "/api/ai/analyze-audio",
@@ -221,6 +229,7 @@ def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
             body = ai_resp.json()
             assert body["is_business_call"] is True
             assert body["saved_lead"]["business_name"] == "Sunrise Bakery"
+            assert "વેબસાઈટ" in body["summary_gu"]
             rec_id = body["recording_id"]
             assert rec_id is not None
 
@@ -255,8 +264,48 @@ def test_ignore_list_and_ai_audio_flow(monkeypatch=None):
                     break
                 time.sleep(0.1)
             assert job_data is not None and job_data["status"] == "completed", job_data
+            assert job_data["progress_pct"] == 100
             assert job_data["result"]["saved_lead"]["business_name"] == "Sunrise Bakery"
             assert len(job_data["result"]["saved_lead"]["call_logs"]) == 2
+            assert "વેબસાઈટ" in job_data["result"]["summary_gu"]
+
+            # Filename contact matching when caller phone & spoken name are empty
+            def fake_gemini_no_phone(**_kwargs):
+                return {
+                    "is_business_call": True,
+                    "business_name": "",
+                    "contact_person": "",
+                    "phone": "",
+                    "summary": "Follow up discussion.",
+                    "summary_gu": "ફોલો-અપ વિશે વાતચીત થઈ.",
+                    "call_note": "Discussed details.",
+                    "call_note_gu": "વિગતોની ચર્ચા કરી.",
+                    "call_outcome": "Connected",
+                    "status": "Interested",
+                    "next_follow_up_iso": "",
+                    "transcript": "Follow up call.",
+                    "transcript_gu": "ફોલો-અપ કોલ.",
+                }
+
+            ai_calls._run_gemini_audio_analysis = fake_gemini_no_phone
+            fn_resp = client.post(
+                "/api/ai/analyze-audio",
+                data={"auto_save": "false"},
+                files={"audio": ("Sunrise Bakery-2612261400.m4a", b"FAKE_BYTES", "audio/m4a")},
+            )
+            assert fn_resp.status_code == 200
+            fn_body = fn_resp.json()
+            assert fn_body["matched_lead"]["business_name"] == "Sunrise Bakery"
+            assert "97777" in (fn_body["phone"] or "")
+
+            # Translation endpoint
+            tr_resp = client.post(
+                "/api/ai/translate",
+                json={"texts": ["Needs website", "Call tomorrow"], "target_lang": "gu"},
+            )
+            assert tr_resp.status_code == 200
+            assert tr_resp.json()["translations"] == ["[gu] Needs website", "[gu] Call tomorrow"]
         finally:
             ai_calls._run_gemini_audio_analysis = orig_fn
+            ai_calls._translate_texts_sync = orig_tr
 

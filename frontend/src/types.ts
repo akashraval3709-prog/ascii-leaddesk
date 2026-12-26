@@ -85,11 +85,14 @@ export interface AIExtractionResult {
   contact_person: string | null;
   phone: string | null;
   summary: string;
+  summary_gu?: string;
   call_note: string;
+  call_note_gu?: string;
   call_outcome: CallOutcome;
   status: LeadStatus;
   next_follow_up_at: string | null;
   transcript: string | null;
+  transcript_gu?: string | null;
   recording_id: number | null;
   matched_lead: LeadSummaryRef | null;
   saved_lead: Lead | null;

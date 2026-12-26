@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowLeft,
   CalendarClock,
   Check,
   Edit3,
   FileText,
+  Languages,
   MessageCircle,
   Mic,
   Phone,
@@ -12,7 +13,13 @@ import {
   Trash2,
   User,
 } from "lucide-react";
-import { deleteRecordingAudio, getRecordingAudioUrl } from "../api/client";
+import {
+  deleteRecordingAudio,
+  getPreferredSummaryLang,
+  getRecordingAudioUrl,
+  setPreferredSummaryLang,
+  translateTexts,
+} from "../api/client";
 import { Lead } from "../types";
 import { formatDateTimeShort, QUICK_FOLLOW_UP_CHIPS } from "../utils/dates";
 import { buildTelLink, buildWhatsAppLink, WHATSAPP_TEMPLATES } from "../utils/phone";
@@ -45,6 +52,57 @@ export function LeadDetail({
   const [deleting, setDeleting] = useState(false);
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
   const [deletingRecId, setDeletingRecId] = useState<number | null>(null);
+  const [viewLang, setViewLang] = useState<"en" | "gu">(getPreferredSummaryLang);
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [translatedMap, setTranslatedMap] = useState<Record<string, Record<string, string>>>({});
+
+  useEffect(() => {
+    setTranslateError(null);
+  }, [lead.id]);
+
+  async function handleSwitchLanguage(nextLang: "en" | "gu") {
+    setViewLang(nextLang);
+    setPreferredSummaryLang(nextLang);
+    setTranslateError(null);
+
+    const cacheKey = `${lead.id}:${nextLang}`;
+    if (translatedMap[cacheKey]) return;
+
+    const entries: { key: string; text: string }[] = [];
+    if (lead.summary && lead.summary.trim()) {
+      entries.push({ key: "summary", text: lead.summary });
+    }
+    for (const log of lead.call_logs || []) {
+      if (log.note && log.note.trim()) {
+        entries.push({ key: `note:${log.id}`, text: log.note });
+      }
+      if (log.transcript && log.transcript.trim()) {
+        entries.push({ key: `tr:${log.id}`, text: log.transcript });
+      }
+    }
+    if (entries.length === 0) return;
+
+    setTranslating(true);
+    try {
+      const translated = await translateTexts(
+        entries.map((e) => e.text),
+        nextLang
+      );
+      const bucket: Record<string, string> = {};
+      entries.forEach((e, idx) => {
+        bucket[e.key] = translated[idx] ?? e.text;
+      });
+      setTranslatedMap((prev) => ({ ...prev, [cacheKey]: bucket }));
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : "Translation failed.");
+    } finally {
+      setTranslating(false);
+    }
+  }
+
+  const activeCache = translatedMap[`${lead.id}:${viewLang}`];
+  const displaySummary = (activeCache && activeCache.summary) || lead.summary;
 
   const waRaw = lead.whatsapp_same_as_phone ? lead.phone : lead.whatsapp_number || lead.phone;
   const activeTemplate =
@@ -222,11 +280,48 @@ export function LeadDetail({
 
         {/* Conversation Summary */}
         <div>
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Conversation Summary
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Conversation Summary
+            </h3>
+            <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100 p-0.5">
+              <Languages className="ml-1.5 h-3 w-3 text-slate-500" />
+              <button
+                type="button"
+                disabled={translating}
+                onClick={() => handleSwitchLanguage("en")}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                  viewLang === "en"
+                    ? "bg-white text-slate-900 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                disabled={translating}
+                onClick={() => handleSwitchLanguage("gu")}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                  viewLang === "gu"
+                    ? "bg-white text-slate-900 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                ગુજ
+              </button>
+            </div>
+          </div>
+          {translating && (
+            <p className="mt-1 text-[11px] font-medium text-emerald-700">
+              Translating to {viewLang === "gu" ? "Gujarati..." : "English..."}
+            </p>
+          )}
+          {translateError && (
+            <p className="mt-1 text-[11px] text-red-600">{translateError}</p>
+          )}
           <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-700">
-            {lead.summary || (
+            {displaySummary || (
               <span className="italic text-slate-400">No notes added yet. Tap Edit to add context.</span>
             )}
           </div>
@@ -277,8 +372,10 @@ export function LeadDetail({
                       {formatDateTimeShort(log.called_at)}
                     </span>
                   </div>
-                  {log.note && (
-                    <p className="text-xs leading-relaxed text-slate-600">{log.note}</p>
+                  {(activeCache?.[`note:${log.id}`] || log.note) && (
+                    <p className="text-xs leading-relaxed text-slate-600">
+                      {activeCache?.[`note:${log.id}`] || log.note}
+                    </p>
                   )}
                   {log.has_audio && log.recording_id && (
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5">
@@ -330,7 +427,7 @@ export function LeadDetail({
                       </button>
                       {expandedTranscriptId === log.id && (
                         <p className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap">
-                          {log.transcript}
+                          {activeCache?.[`tr:${log.id}`] || log.transcript}
                         </p>
                       )}
                     </div>

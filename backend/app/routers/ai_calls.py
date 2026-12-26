@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
@@ -21,7 +22,15 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.database import get_db, get_session_factory
 from app.models import CALL_OUTCOMES, LEAD_STATUSES, AIJob, CallLog, CallRecording, Lead
-from app.schemas import AIExtractionOut, AIJobCreateOut, AIJobStatusOut, LeadOut, LeadSummaryRef
+from app.schemas import (
+    AIExtractionOut,
+    AIJobCreateOut,
+    AIJobStatusOut,
+    AITranslateIn,
+    AITranslateOut,
+    LeadOut,
+    LeadSummaryRef,
+)
 from app.utils import ensure_utc, normalize_phone, utc_now
 
 logger = logging.getLogger("ascii_leaddesk.ai")
@@ -95,7 +104,9 @@ _AI_SCHEMA: Dict[str, Any] = {
         "contact_person": {"type": "string"},
         "phone": {"type": "string"},
         "summary": {"type": "string"},
+        "summary_gu": {"type": "string"},
         "call_note": {"type": "string"},
+        "call_note_gu": {"type": "string"},
         "call_outcome": {"type": "string", "enum": list(CALL_OUTCOMES)},
         "status": {"type": "string", "enum": list(LEAD_STATUSES)},
         "next_follow_up_iso": {
@@ -103,11 +114,14 @@ _AI_SCHEMA: Dict[str, Any] = {
             "description": "ISO-8601 datetime with timezone offset or Z if a callback date/time was discussed, else empty string.",
         },
         "transcript": {"type": "string"},
+        "transcript_gu": {"type": "string"},
     },
     "required": [
         "is_business_call",
         "summary",
+        "summary_gu",
         "call_note",
+        "call_note_gu",
         "call_outcome",
         "status",
         "transcript",
@@ -223,6 +237,23 @@ def _transcode_file_to_mp3_if_needed(
     return raw_path, fallback_mime, filename or "recording.aac"
 
 
+def _extract_name_hint_from_filename(filename: Optional[str]) -> Optional[str]:
+    if not filename:
+        return None
+    stem = Path(filename).stem
+    # Strip Oppo/Samsung recording timestamp suffixes like "-2612261300" or "_20261226_1300"
+    cleaned = re.sub(r"[-_\s]*\d{6,}$", "", stem).strip()
+    cleaned = re.sub(r"[-_\s]+", " ", cleaned).strip()
+    lower = cleaned.lower()
+    if not cleaned or len(cleaned) < 2:
+        return None
+    if lower in {"recording", "voice note", "voice-note", "call", "audio", "qa live test", "qa test"}:
+        return None
+    if re.fullmatch(r"[\d\W]+", cleaned):
+        return None
+    return cleaned[:120]
+
+
 def _run_gemini_audio_analysis(
     audio_bytes: Optional[bytes] = None,
     audio_path: Optional[Path] = None,
@@ -231,6 +262,7 @@ def _run_gemini_audio_analysis(
     mode: str = "recording",
     caller_phone: Optional[str] = None,
     existing_lead_name: Optional[str] = None,
+    filename_hint: Optional[str] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
     from google import genai
@@ -258,6 +290,8 @@ def _run_gemini_audio_analysis(
         context_lines.append(f"Caller phone number from device: {caller_phone}")
     if existing_lead_name:
         context_lines.append(f"Matched existing client in CRM: {existing_lead_name}")
+    if filename_hint:
+        context_lines.append(f"Contact/Recording filename label from phone dialer: {filename_hint}")
 
     prompt = (
         "You are the CRM assistant for ASCII WEB STUDIO (a web design & development agency).\n"
@@ -266,24 +300,28 @@ def _run_gemini_audio_analysis(
         + "\n\nCRITICAL RULE: Never invent or hallucinate names, numbers, or conversations. "
         "If the audio contains only silence, static, or unintelligible noise with no spoken words, "
         "set is_business_call=false, business_name='', contact_person='', phone='', "
-        "summary='No audible speech detected.', call_note='Silent or empty audio.', transcript=''.\n\n"
+        "summary='No audible speech detected.', summary_gu='કોઈ અવાજ કે વાતચીત સંભળાઈ નથી.', "
+        "call_note='Silent or empty audio.', call_note_gu='ખાલી અથવા અવાજ વગરનું રેકોર્ડિંગ.', transcript='', transcript_gu=''.\n\n"
         "Extract structured CRM fields as JSON:\n"
-        "1. is_business_call: Set true if it relates to web/app/digital services, client inquiry, quotation, project follow-up, or a dictated CRM voice note. Set false if silent or clearly casual personal/family conversation.\n"
-        "2. business_name: Business or client company name (use matched existing client name if known, or best name mentioned; empty string if unknown).\n"
-        "3. contact_person: Person's name if mentioned, else empty string.\n"
-        "4. phone: Phone number if spoken, else empty string.\n"
-        "5. summary: Concise 1-3 sentence English summary covering all key requirements, budget, and decisions discussed.\n"
-        "6. call_note: Concise 1-2 sentence note for the call history log.\n"
-        "7. call_outcome: Best matching outcome from the enum.\n"
-        "8. status: Best matching lead status from the enum.\n"
-        f"9. next_follow_up_iso: If a callback day/time was agreed (e.g. 'tomorrow 10 AM', 'kal', 'parmadivse', 'Monday'), resolve it relative to {local_now.strftime('%Y-%m-%d %H:%M')} in {tz_label} and output full ISO-8601 with offset (e.g. {local_now.strftime('%Y-%m-%d')}T10:00:00{sign}{abs(offset_hours):02d}:{offset_mins:02d}). If no follow-up date was mentioned, return empty string.\n"
-        "10. transcript: Clean readable transcript or key bullet summary of what was spoken."
+        "1. is_business_call: Set true if it relates to web/app/digital services, client inquiry, quotation, project follow-up, testing CRM call sync, or a dictated CRM voice note. Set false only if silent or clearly casual personal/family conversation.\n"
+        "2. business_name: Business, shop, or client company name mentioned (use matched existing client name if known; if no company name was spoken, use contact/caller name or phone dialer label like filename hint if available).\n"
+        "3. contact_person: Person's name if mentioned or known from phone dialer label, else empty string.\n"
+        "4. phone: Phone number if spoken or provided in device caller phone, else empty string.\n"
+        "5. summary: Concise 1-3 sentence English summary covering all key requirements, pricing/budget, and decisions discussed.\n"
+        "6. summary_gu: Natural, simple Gujarati translation (ગુજરાતી લિપિમાં) of the same summary.\n"
+        "7. call_note: Concise 1-2 sentence English note for the call history log.\n"
+        "8. call_note_gu: Natural, simple Gujarati translation (ગુજરાતી લિપિમાં) of the call history note.\n"
+        "9. call_outcome: Best matching outcome from the enum.\n"
+        "10. status: Best matching lead status from the enum.\n"
+        f"11. next_follow_up_iso: Carefully detect ANY callback or follow-up date/time discussed (e.g. 'tomorrow', 'kal', 'aavti kale', 'saanje', '10 vage', 'Monday', 'somvare', '2 days', 'next week'), resolve it relative to {local_now.strftime('%Y-%m-%d %H:%M')} in {tz_label} and output full ISO-8601 with offset (e.g. {local_now.strftime('%Y-%m-%d')}T10:00:00{sign}{abs(offset_hours):02d}:{offset_mins:02d}). If no follow-up date was mentioned, return empty string.\n"
+        "12. transcript: Clean readable English transcript/key conversation points.\n"
+        "13. transcript_gu: Clean readable Gujarati translation (ગુજરાતી લિપિમાં) of the transcript/key conversation points."
     )
 
     client = genai.Client(
         api_key=settings.gemini_api_key,
         http_options={
-            "timeout": 180_000,
+            "timeout": 300_000,
             "retry_options": {
                 "attempts": 2,
                 "initial_delay": 1.0,
@@ -435,8 +473,9 @@ def _process_audio_pipeline_from_file(
     settings = get_settings()
     cleaned_phone = phone.strip() if phone and phone.strip() else None
     phone_norm = normalize_phone(cleaned_phone) if cleaned_phone else ""
+    filename_hint = _extract_name_hint_from_filename(original_filename)
 
-    def _lookup_lead(sess: Session) -> Tuple[Optional[int], Optional[str]]:
+    def _lookup_lead(sess: Session) -> Tuple[Optional[int], Optional[str], Optional[str]]:
         row: Optional[Lead] = None
         if lead_id is not None:
             row = sess.scalars(select(Lead).where(Lead.id == lead_id)).first()
@@ -446,15 +485,27 @@ def _process_audio_pipeline_from_file(
                 .where(Lead.phone_normalized == phone_norm)
                 .order_by(Lead.updated_at.desc(), Lead.id.desc())
             ).first()
-        return (row.id, row.business_name) if row else (None, None)
+        elif filename_hint:
+            hint_lower = filename_hint.lower()
+            first_word = hint_lower.split()[0]
+            all_rows = sess.scalars(select(Lead).order_by(Lead.updated_at.desc(), Lead.id.desc())).all()
+            for r in all_rows:
+                b_low = (r.business_name or "").lower()
+                c_low = (r.contact_person or "").lower()
+                if hint_lower in b_low or hint_lower in c_low or (len(first_word) >= 3 and (first_word in b_low or first_word in c_low)):
+                    row = r
+                    break
+        return (row.id, row.business_name, row.phone) if row else (None, None, None)
 
     if session_factory is not None:
         with session_factory() as lookup_db:
-            initial_lead_id, initial_lead_name = _lookup_lead(lookup_db)
+            initial_lead_id, initial_lead_name, initial_lead_phone = _lookup_lead(lookup_db)
     elif db is not None:
-        initial_lead_id, initial_lead_name = _lookup_lead(db)
+        initial_lead_id, initial_lead_name, initial_lead_phone = _lookup_lead(db)
     else:
-        initial_lead_id, initial_lead_name = (None, None)
+        initial_lead_id, initial_lead_name, initial_lead_phone = (None, None, None)
+
+    effective_caller_phone = cleaned_phone or initial_lead_phone
 
     if progress_cb:
         progress_cb(20, "Preparing & compressing audio...")
@@ -476,19 +527,20 @@ def _process_audio_pipeline_from_file(
                 mime_type=mime_type,
                 tz_offset_minutes=tz_offset_minutes,
                 mode=mode,
-                caller_phone=cleaned_phone,
+                caller_phone=effective_caller_phone,
                 existing_lead_name=initial_lead_name,
+                filename_hint=filename_hint,
                 progress_cb=progress_cb,
             )
         except TypeError:
-            # Backward compatibility for unit test monkeypatches without progress_cb kwarg
+            # Backward compatibility for unit test monkeypatches without extra kwargs
             ai_data = _run_gemini_audio_analysis(
                 audio_bytes=inline_bytes,
                 audio_path=None if inline_bytes is not None else final_path,
                 mime_type=mime_type,
                 tz_offset_minutes=tz_offset_minutes,
                 mode=mode,
-                caller_phone=cleaned_phone,
+                caller_phone=effective_caller_phone,
                 existing_lead_name=initial_lead_name,
             )
     except HTTPException:
@@ -509,12 +561,20 @@ def _process_audio_pipeline_from_file(
         progress_cb(90, "Saving lead & call analysis to database...")
 
     is_business = bool(ai_data.get("is_business_call", True))
-    extracted_phone = _s(ai_data.get("phone")) or cleaned_phone
+    extracted_phone = _s(ai_data.get("phone")) or effective_caller_phone
     business_name = _s(ai_data.get("business_name")) or None
     contact_person = _s(ai_data.get("contact_person")) or None
+    if not business_name and not initial_lead_name and filename_hint:
+        business_name = filename_hint
+    if not contact_person and filename_hint:
+        contact_person = filename_hint
+
     summary = _s(ai_data.get("summary"))
+    summary_gu = _s(ai_data.get("summary_gu"))
     call_note = _s(ai_data.get("call_note")) or summary
+    call_note_gu = _s(ai_data.get("call_note_gu")) or summary_gu
     transcript = _s(ai_data.get("transcript")) or None
+    transcript_gu = _s(ai_data.get("transcript_gu")) or None
     outcome = ai_data.get("call_outcome") if ai_data.get("call_outcome") in CALL_OUTCOMES else "Connected"
     lead_status = ai_data.get("status") if ai_data.get("status") in LEAD_STATUSES else "Follow-Up"
     next_follow_up = _parse_iso_dt(_s(ai_data.get("next_follow_up_iso")))
@@ -622,11 +682,14 @@ def _process_audio_pipeline_from_file(
             contact_person=contact_person or (matched_lead.contact_person if matched_lead else None),
             phone=extracted_phone,
             summary=summary,
+            summary_gu=summary_gu,
             call_note=call_note,
+            call_note_gu=call_note_gu,
             call_outcome=outcome,  # type: ignore[arg-type]
             status=lead_status,  # type: ignore[arg-type]
             next_follow_up_at=next_follow_up,
             transcript=transcript,
+            transcript_gu=transcript_gu,
             recording_id=recording_row.id if recording_row else None,
             matched_lead=LeadSummaryRef.model_validate(matched_lead) if matched_lead else None,
             saved_lead=saved_lead_out,
@@ -906,6 +969,88 @@ def delete_recording_audio(recording_id: int, db: Session = Depends(get_db)) -> 
     rec.size_bytes = 0
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
+    from google import genai
+
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GEMINI_API_KEY is not configured on the backend.",
+        )
+
+    lang_desc = (
+        "natural, simple, clear Gujarati (ગુજરાતી લિપિમાં)"
+        if target_lang == "gu"
+        else "clear, concise business English"
+    )
+    prompt = (
+        f"Translate each string in the JSON array below into {lang_desc}.\n"
+        "Preserve all phone numbers, currency amounts (₹/$), dates, and technical/brand names accurately.\n"
+        "Return a JSON object with key 'translations' matching the exact same array length and order.\n\n"
+        f"Input JSON array:\n{json.dumps(texts, ensure_ascii=False)}"
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "translations": {
+                "type": "array",
+                "items": {"type": "string"},
+            }
+        },
+        "required": ["translations"],
+    }
+
+    client = genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options={
+            "timeout": 45_000,
+            "retry_options": {"attempts": 2, "initial_delay": 0.5, "max_delay": 2.0},
+        },
+    )
+
+    candidate_models = []
+    for m in ["gemini-3.5-flash-lite", "gemini-4-hydrogen", settings.gemini_model]:
+        if m and m not in candidate_models:
+            candidate_models.append(m)
+
+    for idx, model_name in enumerate(candidate_models):
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                },
+                store=False,
+            )
+            data = json.loads((interaction.output_text or "{}").strip())
+            out = data.get("translations") or []
+            if isinstance(out, list) and len(out) == len(texts):
+                return [str(x) for x in out]
+            if isinstance(out, list) and len(out) > 0:
+                return [str(out[i]) if i < len(out) else texts[i] for i in range(len(texts))]
+        except Exception as exc:
+            if idx < len(candidate_models) - 1:
+                continue
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Translation failed ({type(exc).__name__}).",
+            )
+    return texts
+
+
+@router.post("/api/ai/translate", response_model=AITranslateOut)
+async def translate_crm_texts(payload: AITranslateIn) -> AITranslateOut:
+    """Translate CRM summaries, call notes, or transcripts between English and Gujarati."""
+    translated = await run_in_threadpool(
+        _translate_texts_sync, payload.texts, payload.target_lang
+    )
+    return AITranslateOut(target_lang=payload.target_lang, translations=translated)
 
 
 _APP_VERSION_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}

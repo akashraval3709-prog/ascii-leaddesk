@@ -859,6 +859,7 @@ export default function App() {
       <AIVoiceModal
         isOpen={aiModalOpen}
         targetLead={aiTargetLead}
+        allLeads={leads}
         initialPhone={aiInitialPhone}
         initialMode={aiInitialMode}
         initialFilePath={aiInitialFilePath}

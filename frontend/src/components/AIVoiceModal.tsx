@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   FileAudio,
+  Languages,
   Mic,
   RefreshCw,
   Sparkles,
@@ -9,7 +10,11 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { analyzeAudioWithAI } from "../api/client";
+import {
+  analyzeAudioWithAI,
+  getPreferredSummaryLang,
+  setPreferredSummaryLang,
+} from "../api/client";
 import {
   isAndroidNativeApp,
   listRecentPhoneRecordings,
@@ -36,6 +41,7 @@ import {
 interface AIVoiceModalProps {
   isOpen: boolean;
   targetLead?: Lead | null;
+  allLeads?: Lead[];
   initialPhone?: string | null;
   initialMode?: "voice_note" | "recording";
   initialFilePath?: string | null;
@@ -50,6 +56,7 @@ interface AIVoiceModalProps {
 export function AIVoiceModal({
   isOpen,
   targetLead,
+  allLeads = [],
   initialPhone,
   initialMode = "voice_note",
   initialFilePath = null,
@@ -70,6 +77,8 @@ export function AIVoiceModal({
   const [error, setError] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<AIExtractionResult | null>(null);
   const [manualFallbackOpen, setManualFallbackOpen] = useState(false);
+  const [filenameMatchedLead, setFilenameMatchedLead] = useState<Lead | null>(null);
+  const [summaryLang, setSummaryLang] = useState<"en" | "gu">(getPreferredSummaryLang);
 
   const isAndroid = isAndroidNativeApp();
   const [recentRecordings, setRecentRecordings] = useState<RecentRecordingItem[]>([]);
@@ -101,10 +110,12 @@ export function AIVoiceModal({
     setError(null);
     setExtracted(null);
     setManualFallbackOpen(false);
+    setFilenameMatchedLead(null);
     setBgStartedMsg(null);
     setAudioBlob(null);
     setRecordSeconds(0);
     setIsRecording(false);
+    setSummaryLang(getPreferredSummaryLang());
     setBusinessName(targetLead?.business_name || "");
     setContactPerson(targetLead?.contact_person || "");
     setPhone(targetLead?.phone || initialPhone || "");
@@ -139,21 +150,62 @@ export function AIVoiceModal({
     return /^2[4-9](0[1-9]|1[0-2])[0-3]\d[0-2]\d[0-5]\d$/.test(digits);
   }
 
+  function extractNameHintFromFilename(filename: string): string {
+    const noExt = filename.replace(/\.[^.]+$/, "");
+    const noTs = noExt.replace(/[-_\s]*\d{6,}$/, "").trim();
+    const cleaned = noTs.replace(/[-_\s]+/g, " ").trim();
+    const lower = cleaned.toLowerCase();
+    if (!cleaned || cleaned.length < 2) return "";
+    if (["recording", "voice note", "voice-note", "call", "audio"].includes(lower)) return "";
+    if (/^[\d\W]+$/.test(cleaned)) return "";
+    return cleaned;
+  }
+
+  function matchLeadByFilename(filename: string): { lead: Lead | null; nameHint: string } {
+    const hint = extractNameHintFromFilename(filename);
+    if (!hint || targetLead) return { lead: targetLead || null, nameHint: hint };
+    const low = hint.toLowerCase();
+    const firstWord = low.split(/\s+/)[0] || "";
+    const match =
+      allLeads.find((l) => {
+        const b = (l.business_name || "").toLowerCase();
+        const c = (l.contact_person || "").toLowerCase();
+        return (
+          b.includes(low) ||
+          c.includes(low) ||
+          (firstWord.length >= 3 && (b.includes(firstWord) || c.includes(firstWord)))
+        );
+      }) || null;
+    return { lead: match, nameHint: hint };
+  }
+
   async function loadNativeRecording(path: string, guessedPhone: string, autoRun = false) {
     setError(null);
     setBgStartedMsg(null);
     setExtracted(null);
     setManualFallbackOpen(false);
-    const cleanPhone = guessedPhone && !isLikelyTimestampDigits(guessedPhone) ? guessedPhone : "";
-    if (cleanPhone && !phone) {
-      setPhone(cleanPhone);
+
+    const filenameFromPath = path.split(/[\\/]/).pop() || path;
+    const { lead: fnLead, nameHint } = matchLeadByFilename(filenameFromPath);
+    setFilenameMatchedLead(fnLead);
+
+    const cleanGuessed = guessedPhone && !isLikelyTimestampDigits(guessedPhone) ? guessedPhone : "";
+    const resolvedPhone = fnLead?.phone || cleanGuessed || phone || "";
+    if (resolvedPhone) setPhone(resolvedPhone);
+    if (fnLead) {
+      setBusinessName(fnLead.business_name);
+      if (fnLead.contact_person) setContactPerson(fnLead.contact_person);
+    } else if (nameHint && !businessName) {
+      setBusinessName(nameHint);
+      setContactPerson((prev) => prev || nameHint);
     }
+
     try {
       const loaded = await readPhoneRecordingAsBlob(path);
       if ("largeFile" in loaded) {
         const started = await processPhoneRecordingBackground({
           path,
-          phone: cleanPhone || phone || "",
+          phone: resolvedPhone,
         });
         if (started) {
           setBgStartedMsg(
@@ -165,7 +217,7 @@ export function AIVoiceModal({
       setAudioBlob(loaded.blob);
       setAudioFilename(loaded.name);
       if (autoRun) {
-        await runAnalyzeOnBlob(loaded.blob, loaded.name, cleanPhone || phone || null);
+        await runAnalyzeOnBlob(loaded.blob, loaded.name, resolvedPhone || null, fnLead, nameHint);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load phone recording.");
@@ -257,9 +309,37 @@ export function AIVoiceModal({
     setExtracted(null);
     setAudioBlob(file);
     setAudioFilename(file.name);
+    const { lead: fnLead, nameHint } = matchLeadByFilename(file.name);
+    setFilenameMatchedLead(fnLead);
+    if (fnLead) {
+      if (!phone) setPhone(fnLead.phone);
+      if (!businessName) setBusinessName(fnLead.business_name);
+      if (!contactPerson && fnLead.contact_person) setContactPerson(fnLead.contact_person);
+    } else if (nameHint) {
+      if (!businessName) setBusinessName(nameHint);
+      if (!contactPerson) setContactPerson(nameHint);
+    }
   }
 
-  async function runAnalyzeOnBlob(blobToUse: Blob, nameToUse: string, phoneOverride?: string | null) {
+  function applyLanguageToFields(res: AIExtractionResult, lang: "en" | "gu") {
+    if (lang === "gu") {
+      setSummary(res.summary_gu || res.summary || "");
+      setCallNote(res.call_note_gu || res.summary_gu || res.call_note || res.summary || "");
+      setTranscript(res.transcript_gu || res.transcript || "");
+    } else {
+      setSummary(res.summary || "");
+      setCallNote(res.call_note || res.summary || "");
+      setTranscript(res.transcript || "");
+    }
+  }
+
+  async function runAnalyzeOnBlob(
+    blobToUse: Blob,
+    nameToUse: string,
+    phoneOverride?: string | null,
+    matchedOverride?: Lead | null,
+    nameHintOverride?: string
+  ) {
     setError(null);
     setBgStartedMsg(null);
     setAnalyzing(true);
@@ -276,12 +356,15 @@ export function AIVoiceModal({
       });
     }, 1000);
 
+    const effectiveLead = targetLead || matchedOverride || filenameMatchedLead;
+    const effectiveNameHint = nameHintOverride || extractNameHintFromFilename(nameToUse);
+
     try {
       const res = await analyzeAudioWithAI({
         audio: blobToUse,
         filename: nameToUse,
-        phone: targetLead?.phone || phoneOverride || phone || initialPhone || null,
-        leadId: targetLead?.id || null,
+        phone: effectiveLead?.phone || phoneOverride || phone || initialPhone || null,
+        leadId: effectiveLead?.id || null,
         durationSeconds: recordSeconds || null,
         mode,
         autoSave: false,
@@ -295,15 +378,19 @@ export function AIVoiceModal({
       setAnalyzePercent(100);
       setExtracted(res);
       setManualFallbackOpen(false);
-      setBusinessName(res.business_name || targetLead?.business_name || "");
-      setContactPerson(res.contact_person || targetLead?.contact_person || "");
-      setPhone(res.phone || targetLead?.phone || phoneOverride || initialPhone || phone || "");
+      setBusinessName(
+        res.business_name || effectiveLead?.business_name || effectiveNameHint || ""
+      );
+      setContactPerson(
+        res.contact_person || effectiveLead?.contact_person || effectiveNameHint || ""
+      );
+      setPhone(
+        res.phone || effectiveLead?.phone || phoneOverride || initialPhone || phone || ""
+      );
       setStatus(res.status || "Follow-Up");
       setOutcome(res.call_outcome || "Connected");
-      setSummary(res.summary || "");
-      setCallNote(res.call_note || res.summary || "");
       setNextFollowUpLocal(toLocalDateTimeInputValue(res.next_follow_up_at));
-      setTranscript(res.transcript || "");
+      applyLanguageToFields(res, summaryLang);
     } catch (err) {
       setError(err instanceof Error ? err.message : "AI analysis failed.");
     } finally {
@@ -335,7 +422,8 @@ export function AIVoiceModal({
 
     setSaving(true);
     try {
-      const matchedId = targetLead?.id || extracted?.matched_lead?.id || null;
+      const matchedId =
+        targetLead?.id || extracted?.matched_lead?.id || filenameMatchedLead?.id || null;
       await onSaveExtracted({
         matchedLeadId: matchedId,
         leadPayload: {
@@ -652,9 +740,54 @@ export function AIVoiceModal({
                 </div>
               )}
 
-              {extracted?.matched_lead && (
+              {(extracted?.matched_lead || filenameMatchedLead) && (
                 <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-                  Matched existing lead: <strong>{extracted.matched_lead.business_name}</strong> — will append to its Call History!
+                  Matched existing lead:{" "}
+                  <strong>
+                    {extracted?.matched_lead?.business_name || filenameMatchedLead?.business_name}
+                  </strong>{" "}
+                  — will append to its Call History!
+                </div>
+              )}
+
+              {extracted && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                    <Languages className="h-3.5 w-3.5 text-slate-500" />
+                    <span>Summary Language</span>
+                  </div>
+                  <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSummaryLang("en");
+                        setPreferredSummaryLang("en");
+                        applyLanguageToFields(extracted, "en");
+                      }}
+                      className={`rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                        summaryLang === "en"
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      English
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSummaryLang("gu");
+                        setPreferredSummaryLang("gu");
+                        applyLanguageToFields(extracted, "gu");
+                      }}
+                      className={`rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                        summaryLang === "gu"
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      ગુજરાતી
+                    </button>
+                  </div>
                 </div>
               )}
 

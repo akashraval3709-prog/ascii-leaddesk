@@ -277,15 +277,28 @@ class AIExtractionOut(BaseModel):
     contact_person: Optional[str] = None
     phone: Optional[str] = None
     summary: str = ""
+    summary_gu: str = ""
     call_note: str = ""
+    call_note_gu: str = ""
     call_outcome: CallOutcomeLiteral = "Connected"
     status: LeadStatusLiteral = "Follow-Up"
     next_follow_up_at: Optional[datetime] = None
     transcript: Optional[str] = None
+    transcript_gu: Optional[str] = None
     recording_id: Optional[int] = None
     matched_lead: Optional[LeadSummaryRef] = None
     saved_lead: Optional[LeadOut] = None
     skipped_reason: Optional[str] = None
+
+
+class AITranslateIn(BaseModel):
+    texts: List[str] = Field(..., min_length=1, max_length=25)
+    target_lang: Literal["en", "gu"] = "gu"
+
+
+class AITranslateOut(BaseModel):
+    target_lang: Literal["en", "gu"]
+    translations: List[str]
 
 
 class AIJobCreateOut(BaseModel):
