@@ -3,8 +3,10 @@ import {
   ArrowLeft,
   CalendarClock,
   Check,
+  ChevronRight,
   Edit3,
   FileText,
+  History,
   Languages,
   MessageCircle,
   Mic,
@@ -12,6 +14,7 @@ import {
   PhoneCall,
   Trash2,
   User,
+  X,
 } from "lucide-react";
 import {
   deleteRecordingAudio,
@@ -51,6 +54,8 @@ export function LeadDetail({
   const [deleting, setDeleting] = useState(false);
   const [expandedTranscriptId, setExpandedTranscriptId] = useState<number | null>(null);
   const [deletingRecId, setDeletingRecId] = useState<number | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyOrder, setHistoryOrder] = useState<"asc" | "desc">("asc");
   const [viewLang, setViewLang] = useState<"en" | "gu">("en");
   const [translatingLang, setTranslatingLang] = useState<"en" | "gu" | null>(null);
   const [translateError, setTranslateError] = useState<string | null>(null);
@@ -64,6 +69,7 @@ export function LeadDetail({
   useEffect(() => {
     setTranslateError(null);
     setTranslatingLang(null);
+    setHistoryOpen(false);
     setViewLang(containsGujarati(lead.summary) ? "gu" : "en");
   }, [lead.id]);
 
@@ -130,6 +136,18 @@ export function LeadDetail({
 
   const activeCache = translatedMap[`${cacheVersion}:${viewLang}`];
   const displaySummary = (activeCache && activeCache.summary) || lead.summary;
+
+  const sortedAscCalls = [...(lead.call_logs || [])].sort(
+    (a, b) => new Date(a.called_at).getTime() - new Date(b.called_at).getTime()
+  );
+  const numberedCalls = sortedAscCalls.map((log, idx) => ({
+    log,
+    callNumber: idx + 1,
+  }));
+  const orderedHistoryCalls =
+    historyOrder === "asc" ? numberedCalls : [...numberedCalls].reverse();
+  const latestCallEntry =
+    numberedCalls.length > 0 ? numberedCalls[numberedCalls.length - 1] : null;
 
   const waRaw = lead.whatsapp_same_as_phone ? lead.phone : lead.whatsapp_number || lead.phone;
   const activeTemplate =
@@ -380,88 +398,56 @@ export function LeadDetail({
             </div>
           </div>
 
-          {!lead.call_logs || lead.call_logs.length === 0 ? (
+          {!latestCallEntry ? (
             <div className="mt-2.5 rounded-xl border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500">
               No calls logged yet. Tap <strong>Log Call</strong> or <strong>AI Voice</strong> after your outreach.
             </div>
           ) : (
-            <ul className="mt-3 space-y-2.5">
-              {lead.call_logs.map((log) => (
-                <li
-                  key={log.id}
-                  className="rounded-xl border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.02)] space-y-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-800">
-                      {log.outcome}
+            <div className="mt-3 space-y-2.5">
+              {/* Compact History Button Link */}
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(true)}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-3 text-left transition hover:border-slate-300 hover:bg-slate-100 cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
+                    <History className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      View Full Call History ({numberedCalls.length})
+                    </div>
+                    <div className="truncate text-[11px] text-slate-500">
+                      Call #1 → Call #{numberedCalls.length} in order with date &amp; time
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+              </button>
+
+              {/* Latest Call Preview Card */}
+              <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.02)] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-white">
+                      Latest · Call #{latestCallEntry.callNumber}
                     </span>
-                    <span className="text-[11px] text-slate-500 tabular-nums">
-                      {formatDateTimeShort(log.called_at)}
+                    <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-800">
+                      {latestCallEntry.log.outcome}
                     </span>
                   </div>
-                  {(activeCache?.[`note:${log.id}`] || log.note) && (
-                    <p className="text-xs leading-relaxed text-slate-600">
-                      {activeCache?.[`note:${log.id}`] || log.note}
-                    </p>
-                  )}
-                  {log.has_audio && log.recording_id && (
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
-                        <span>Call Recording</span>
-                        <button
-                          type="button"
-                          disabled={deletingRecId === log.recording_id}
-                          onClick={async () => {
-                            if (!log.recording_id) return;
-                            setDeletingRecId(log.recording_id);
-                            try {
-                              await deleteRecordingAudio(log.recording_id);
-                              onRecordingDeleted?.();
-                            } finally {
-                              setDeletingRecId(null);
-                            }
-                          }}
-                          className="text-red-600 hover:underline cursor-pointer"
-                        >
-                          {deletingRecId === log.recording_id ? "Deleting..." : "Delete Audio"}
-                        </button>
-                      </div>
-                      <audio
-                        controls
-                        preload="none"
-                        src={getRecordingAudioUrl(log.recording_id)}
-                        className="h-9 w-full"
-                      />
-                    </div>
-                  )}
-                  {log.transcript && (
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedTranscriptId(
-                            expandedTranscriptId === log.id ? null : log.id
-                          )
-                        }
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-                      >
-                        <FileText className="h-3 w-3" />
-                        <span>
-                          {expandedTranscriptId === log.id
-                            ? "Hide AI Transcript"
-                            : "View AI Transcript"}
-                        </span>
-                      </button>
-                      {expandedTranscriptId === log.id && (
-                        <p className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap">
-                          {activeCache?.[`tr:${log.id}`] || log.transcript}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ul>
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    {formatDateTimeShort(latestCallEntry.log.called_at)}
+                  </span>
+                </div>
+                {(activeCache?.[`note:${latestCallEntry.log.id}`] || latestCallEntry.log.note) && (
+                  <p className="text-xs leading-relaxed text-slate-600">
+                    {activeCache?.[`note:${latestCallEntry.log.id}`] || latestCallEntry.log.note}
+                  </p>
+                )}
+              </div>
+            </div>
           )}
         </div>
 
@@ -502,6 +488,187 @@ export function LeadDetail({
           )}
         </div>
       </div>
+
+      {/* Ordered Call History Timeline Sheet / Modal */}
+      {historyOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center p-0 sm:p-4">
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+            onClick={() => setHistoryOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 flex max-h-[90vh] w-full max-w-lg flex-col rounded-t-2xl bg-white shadow-xl sm:rounded-2xl sm:border sm:border-slate-200">
+            {/* Modal Header */}
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3.5 sm:px-5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
+                  <History className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="truncate text-sm font-semibold text-slate-900">
+                    Call History — {lead.business_name}
+                  </h3>
+                  <p className="truncate text-[11px] text-slate-500">
+                    {numberedCalls.length} saved call{numberedCalls.length === 1 ? "" : "s"} ·{" "}
+                    {historyOrder === "asc" ? "Call #1 on top" : "Latest on top"}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                aria-label="Close call history"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* Toolbar: Order Toggle + EN / ગુજ */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-4 py-2.5 sm:px-5">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setHistoryOrder("asc")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    historyOrder === "asc"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  1 → {numberedCalls.length} (Oldest First)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryOrder("desc")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    historyOrder === "desc"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Latest First
+                </button>
+              </div>
+
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-0.5">
+                <Languages className="ml-1 h-3 w-3 text-slate-500" />
+                <button
+                  type="button"
+                  disabled={translatingLang !== null}
+                  onClick={() => handleSwitchLanguage("en")}
+                  className={`rounded px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                    viewLang === "en" ? "bg-slate-900 text-white" : "text-slate-600"
+                  }`}
+                >
+                  {translatingLang === "en" ? "..." : "EN"}
+                </button>
+                <button
+                  type="button"
+                  disabled={translatingLang !== null}
+                  onClick={() => handleSwitchLanguage("gu")}
+                  className={`rounded px-2 py-0.5 text-[11px] font-semibold cursor-pointer ${
+                    viewLang === "gu" ? "bg-slate-900 text-white" : "text-slate-600"
+                  }`}
+                >
+                  {translatingLang === "gu" ? "..." : "ગુજ"}
+                </button>
+              </div>
+            </div>
+
+            {/* Ordered Timeline List */}
+            <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5 pb-safe">
+              <ol className="relative space-y-3 border-l-2 border-slate-200 pl-4">
+                {orderedHistoryCalls.map(({ log, callNumber }) => (
+                  <li key={log.id} className="relative">
+                    <span
+                      className="absolute -left-[25px] top-3 flex h-5 w-5 items-center justify-center rounded-full bg-slate-900 text-[10px] font-bold text-white ring-4 ring-white"
+                      aria-hidden="true"
+                    >
+                      {callNumber}
+                    </span>
+                    <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-slate-900">
+                            Call #{callNumber}
+                          </span>
+                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                            {log.outcome}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+                          {formatDateTimeShort(log.called_at)}
+                        </span>
+                      </div>
+                      {(activeCache?.[`note:${log.id}`] || log.note) && (
+                        <p className="text-xs leading-relaxed text-slate-700">
+                          {activeCache?.[`note:${log.id}`] || log.note}
+                        </p>
+                      )}
+                      {log.has_audio && log.recording_id && (
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                            <span>Call Recording</span>
+                            <button
+                              type="button"
+                              disabled={deletingRecId === log.recording_id}
+                              onClick={async () => {
+                                if (!log.recording_id) return;
+                                setDeletingRecId(log.recording_id);
+                                try {
+                                  await deleteRecordingAudio(log.recording_id);
+                                  onRecordingDeleted?.();
+                                } finally {
+                                  setDeletingRecId(null);
+                                }
+                              }}
+                              className="text-red-600 hover:underline cursor-pointer"
+                            >
+                              {deletingRecId === log.recording_id ? "Deleting..." : "Delete Audio"}
+                            </button>
+                          </div>
+                          <audio
+                            controls
+                            preload="none"
+                            src={getRecordingAudioUrl(log.recording_id)}
+                            className="h-9 w-full"
+                          />
+                        </div>
+                      )}
+                      {log.transcript && (
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedTranscriptId(
+                                expandedTranscriptId === log.id ? null : log.id
+                              )
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                          >
+                            <FileText className="h-3 w-3" />
+                            <span>
+                              {expandedTranscriptId === log.id
+                                ? "Hide AI Transcript"
+                                : "View AI Transcript"}
+                            </span>
+                          </button>
+                          {expandedTranscriptId === log.id && (
+                            <p className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap">
+                              {activeCache?.[`tr:${log.id}`] || log.transcript}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
