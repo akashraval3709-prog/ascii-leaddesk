@@ -619,7 +619,7 @@ export async function analyzeAudioWithAI(params: {
   durationSeconds?: number | null;
   mode?: "recording" | "voice_note";
   autoSave?: boolean;
-  onProgress?: (statusText: string) => void;
+  onProgress?: (statusText: string, percent?: number) => void;
 }): Promise<AIExtractionResult> {
   const form = new FormData();
   form.append("audio", params.audio, params.filename);
@@ -630,36 +630,55 @@ export async function analyzeAudioWithAI(params: {
   form.append("auto_save", params.autoSave ? "true" : "false");
   form.append("tz_offset_minutes", String(-new Date().getTimezoneOffset()));
 
-  params.onProgress?.("Uploading audio...");
-  const startResp = await fetch(`${API_BASE_URL}/api/ai/jobs`, {
-    method: "POST",
-    body: form,
+  params.onProgress?.("Uploading recording...", 3);
+
+  const startData = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE_URL}/api/ai/jobs`);
+    xhr.timeout = 180_000;
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const upPct = Math.max(2, Math.min(20, Math.round((ev.loaded / ev.total) * 20)));
+        const loadedMb = (ev.loaded / (1024 * 1024)).toFixed(1);
+        const totalMb = (ev.total / (1024 * 1024)).toFixed(1);
+        params.onProgress?.(
+          ev.total > 300_000 ? `Uploading audio (${loadedMb}/${totalMb} MB)...` : "Uploading audio...",
+          upPct
+        );
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = JSON.parse(xhr.responseText || "{}") as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && parsed) {
+        resolve(parsed);
+      } else {
+        const detail =
+          parsed && parsed.detail ? String(parsed.detail) : `AI upload failed (${xhr.status})`;
+        reject(new Error(detail));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error("Network error while uploading audio. Please retry."));
+    xhr.ontimeout = () => reject(new Error("Upload timed out. Check connection and retry."));
+    xhr.send(form);
   });
-
-  let startData: Record<string, unknown> | null = null;
-  try {
-    startData = (await startResp.json()) as Record<string, unknown>;
-  } catch {
-    startData = null;
-  }
-
-  if (!startResp.ok) {
-    const detail =
-      startData && startData.detail
-        ? String(startData.detail)
-        : `AI upload failed (${startResp.status})`;
-    throw new Error(detail);
-  }
 
   const jobId = Number(startData?.job_id);
   if (!jobId) {
     throw new Error("Invalid AI job response.");
   }
 
-  params.onProgress?.("AI analyzing recording...");
-  const maxAttempts = 360; // up to 15 minutes (360 * 2.5s)
+  params.onProgress?.("Preparing & compressing audio...", 22);
+  const maxAttempts = 450; // up to ~11 minutes (450 * 1.5s)
   for (let i = 0; i < maxAttempts; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     const pollResp = await fetch(`${API_BASE_URL}/api/ai/jobs/${jobId}`, {
       headers: { Accept: "application/json" },
     });
@@ -669,10 +688,20 @@ export async function analyzeAudioWithAI(params: {
     }
     const job = (await pollResp.json()) as {
       status: string;
+      progress_pct?: number;
+      stage?: string | null;
       error_detail?: string | null;
       result?: AIExtractionResult | null;
     };
+    const pct =
+      typeof job.progress_pct === "number" && job.progress_pct > 0
+        ? Math.max(22, Math.min(99, job.progress_pct))
+        : 40;
+    if (job.stage) {
+      params.onProgress?.(job.stage, pct);
+    }
     if (job.status === "completed" && job.result) {
+      params.onProgress?.("Completed!", 100);
       return job.result;
     }
     if (job.status === "failed") {

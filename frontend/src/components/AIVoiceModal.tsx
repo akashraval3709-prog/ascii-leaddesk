@@ -64,6 +64,8 @@ export function AIVoiceModal({
 
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeStatus, setAnalyzeStatus] = useState("Gemini AI Reading Audio...");
+  const [analyzePercent, setAnalyzePercent] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<AIExtractionResult | null>(null);
@@ -132,20 +134,26 @@ export function AIVoiceModal({
     }
   }
 
+  function isLikelyTimestampDigits(raw: string): boolean {
+    const digits = raw.replace(/\D/g, "");
+    return /^2[4-9](0[1-9]|1[0-2])[0-3]\d[0-2]\d[0-5]\d$/.test(digits);
+  }
+
   async function loadNativeRecording(path: string, guessedPhone: string, autoRun = false) {
     setError(null);
     setBgStartedMsg(null);
     setExtracted(null);
     setManualFallbackOpen(false);
-    if (guessedPhone && !phone) {
-      setPhone(guessedPhone);
+    const cleanPhone = guessedPhone && !isLikelyTimestampDigits(guessedPhone) ? guessedPhone : "";
+    if (cleanPhone && !phone) {
+      setPhone(cleanPhone);
     }
     try {
       const loaded = await readPhoneRecordingAsBlob(path);
       if ("largeFile" in loaded) {
         const started = await processPhoneRecordingBackground({
           path,
-          phone: guessedPhone || phone || "",
+          phone: cleanPhone || phone || "",
         });
         if (started) {
           setBgStartedMsg(
@@ -157,7 +165,7 @@ export function AIVoiceModal({
       setAudioBlob(loaded.blob);
       setAudioFilename(loaded.name);
       if (autoRun) {
-        await runAnalyzeOnBlob(loaded.blob, loaded.name, guessedPhone || phone || null);
+        await runAnalyzeOnBlob(loaded.blob, loaded.name, cleanPhone || phone || null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load phone recording.");
@@ -255,7 +263,19 @@ export function AIVoiceModal({
     setError(null);
     setBgStartedMsg(null);
     setAnalyzing(true);
-    setAnalyzeStatus("Uploading audio...");
+    setAnalyzeStatus("Uploading recording...");
+    setAnalyzePercent(3);
+    setElapsedSeconds(0);
+
+    const ticker = window.setInterval(() => {
+      setElapsedSeconds((s) => s + 1);
+      // Smoothly advance indicator between backend stages up to 88% so UI always looks alive
+      setAnalyzePercent((prev) => {
+        if (prev < 20 || prev >= 88) return prev;
+        return prev + 1;
+      });
+    }, 1000);
+
     try {
       const res = await analyzeAudioWithAI({
         audio: blobToUse,
@@ -265,8 +285,14 @@ export function AIVoiceModal({
         durationSeconds: recordSeconds || null,
         mode,
         autoSave: false,
-        onProgress: (txt) => setAnalyzeStatus(txt),
+        onProgress: (txt, pct) => {
+          setAnalyzeStatus(txt);
+          if (typeof pct === "number") {
+            setAnalyzePercent((prev) => (pct >= prev || pct === 100 ? pct : prev));
+          }
+        },
       });
+      setAnalyzePercent(100);
       setExtracted(res);
       setManualFallbackOpen(false);
       setBusinessName(res.business_name || targetLead?.business_name || "");
@@ -281,6 +307,7 @@ export function AIVoiceModal({
     } catch (err) {
       setError(err instanceof Error ? err.message : "AI analysis failed.");
     } finally {
+      window.clearInterval(ticker);
       setAnalyzing(false);
     }
   }
@@ -550,7 +577,9 @@ export function AIVoiceModal({
                               <div className="truncate font-medium text-slate-800">{rec.name}</div>
                               <div className="truncate text-[11px] text-slate-500">
                                 {sizeLabel} · {dtLabel}
-                                {rec.guessedPhone ? ` · ${rec.guessedPhone}` : ""}
+                                {rec.guessedPhone && !isLikelyTimestampDigits(rec.guessedPhone)
+                                  ? ` · ${rec.guessedPhone}`
+                                  : ""}
                               </div>
                             </div>
                             <button
@@ -572,16 +601,42 @@ export function AIVoiceModal({
             </div>
           )}
 
+          {/* Live Green % Progress Bar while Uploading / Analyzing */}
+          {analyzing && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                <span className="truncate text-emerald-900">{analyzeStatus}</span>
+                <span className="shrink-0 text-emerald-700 tabular-nums">
+                  {analyzePercent}% · {Math.floor(elapsedSeconds / 60)}:
+                  {String(elapsedSeconds % 60).padStart(2, "0")}
+                </span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-emerald-100">
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-300 ease-out"
+                  style={{ width: `${Math.max(4, Math.min(100, analyzePercent))}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-emerald-800/80">
+                Converting &amp; analyzing with Gemini AI — please keep this open a few seconds.
+              </p>
+            </div>
+          )}
+
           {/* Analyze CTA */}
           {audioBlob && !isRecording && !extracted && !manualFallbackOpen && (
             <button
               type="button"
               disabled={analyzing}
               onClick={handleAnalyze}
-              className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              className={`inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg px-4 text-sm font-medium text-white disabled:opacity-75 cursor-pointer ${
+                analyzing ? "bg-emerald-600" : "bg-slate-900 hover:bg-slate-800"
+              }`}
             >
               <Sparkles className="h-4 w-4" />
-              <span>{analyzing ? analyzeStatus : "Analyze with AI & Auto-Fill"}</span>
+              <span>
+                {analyzing ? `${analyzeStatus} (${analyzePercent}%)` : "Analyze with AI & Auto-Fill"}
+              </span>
             </button>
           )}
 

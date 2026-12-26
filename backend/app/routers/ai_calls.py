@@ -9,12 +9,13 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
@@ -25,6 +26,35 @@ from app.utils import ensure_utc, normalize_phone, utc_now
 
 logger = logging.getLogger("ascii_leaddesk.ai")
 router = APIRouter(tags=["AI & Recordings"])
+
+_JOB_PROGRESS_LOCK = threading.Lock()
+_JOB_PROGRESS: Dict[int, Tuple[int, str]] = {}
+
+
+def _set_job_progress(job_id: Optional[int], pct: int, stage: str) -> None:
+    if not job_id:
+        return
+    with _JOB_PROGRESS_LOCK:
+        if len(_JOB_PROGRESS) > 500:
+            # Keep memory bounded by dropping oldest entries
+            oldest = list(_JOB_PROGRESS.keys())[:250]
+            for k in oldest:
+                _JOB_PROGRESS.pop(k, None)
+        _JOB_PROGRESS[job_id] = (max(0, min(100, int(pct))), stage)
+
+
+def _get_job_progress(job_id: int, status_str: str) -> Tuple[int, str]:
+    with _JOB_PROGRESS_LOCK:
+        item = _JOB_PROGRESS.get(job_id)
+    if item is not None:
+        return item
+    if status_str == "completed":
+        return 100, "Completed!"
+    if status_str == "failed":
+        return 0, "Failed"
+    if status_str == "processing":
+        return 50, "AI analyzing recording..."
+    return 5, "Queued on server..."
 
 _EXT_TO_MIME = {
     ".mp3": "audio/mp3",
@@ -201,6 +231,7 @@ def _run_gemini_audio_analysis(
     mode: str = "recording",
     caller_phone: Optional[str] = None,
     existing_lead_name: Optional[str] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
     from google import genai
 
@@ -265,6 +296,8 @@ def _run_gemini_audio_analysis(
     uploaded_file = None
     try:
         if file_size > 15 * 1024 * 1024:
+            if progress_cb:
+                progress_cb(35, f"Uploading large audio ({file_size // (1024 * 1024)} MB) to Gemini AI...")
             if audio_path is not None:
                 uploaded_file = client.files.upload(
                     file=str(audio_path), config={"mime_type": mime_type}
@@ -293,6 +326,8 @@ def _run_gemini_audio_analysis(
                 "mime_type": uploaded_file.mime_type or mime_type,
             }
         else:
+            if progress_cb:
+                progress_cb(38, "Sending audio to Gemini AI...")
             raw_bytes = audio_bytes if audio_bytes is not None else audio_path.read_bytes()  # type: ignore[union-attr]
             b64_audio = base64.b64encode(raw_bytes).decode("utf-8")
             audio_part = {
@@ -300,6 +335,9 @@ def _run_gemini_audio_analysis(
                 "data": b64_audio,
                 "mime_type": mime_type,
             }
+
+        if progress_cb:
+            progress_cb(55, "Gemini AI listening & extracting lead details...")
 
         candidate_models = []
         for m in [
@@ -313,30 +351,47 @@ def _run_gemini_audio_analysis(
 
         interaction = None
         last_exc: Optional[Exception] = None
+        use_low_thinking = True
         for idx, model_name in enumerate(candidate_models):
             try:
-                interaction = client.interactions.create(
-                    model=model_name,
-                    input=[
+                create_kwargs: Dict[str, Any] = {
+                    "model": model_name,
+                    "input": [
                         {"type": "text", "text": prompt},
                         audio_part,
                     ],
-                    response_format={
+                    "response_format": {
                         "type": "text",
                         "mime_type": "application/json",
                         "schema": _AI_SCHEMA,
                     },
-                    store=False,
-                )
+                    "store": False,
+                }
+                if use_low_thinking:
+                    create_kwargs["generation_config"] = {"thinking_level": "low"}
+
+                interaction = client.interactions.create(**create_kwargs)
                 break
             except Exception as exc:
                 last_exc = exc
                 err_msg = str(exc).lower()
+                if use_low_thinking and "thinking_level" in err_msg:
+                    use_low_thinking = False
+                    try:
+                        create_kwargs.pop("generation_config", None)
+                        interaction = client.interactions.create(**create_kwargs)
+                        break
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                        err_msg = str(retry_exc).lower()
+
                 is_transient = any(
                     tok in err_msg
                     for tok in ("503", "429", "500", "502", "504", "404", "unavailable", "resource_exhausted", "overloaded", "timeout")
                 )
                 if idx < len(candidate_models) - 1 and is_transient:
+                    if progress_cb:
+                        progress_cb(62, f"Model busy — switching to {candidate_models[idx + 1]}...")
                     logger.warning(
                         "Gemini model %s failed (%s); falling back to %s.",
                         model_name,
@@ -362,7 +417,7 @@ def _run_gemini_audio_analysis(
 
 
 def _process_audio_pipeline_from_file(
-    db: Session,
+    db: Optional[Session],
     raw_path: Path,
     workdir: Path,
     original_filename: Optional[str],
@@ -374,23 +429,35 @@ def _process_audio_pipeline_from_file(
     auto_save: bool,
     force_save: bool,
     mode: str,
+    session_factory: Optional[Callable[[], Session]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> AIExtractionOut:
     settings = get_settings()
     cleaned_phone = phone.strip() if phone and phone.strip() else None
     phone_norm = normalize_phone(cleaned_phone) if cleaned_phone else ""
 
-    matched_lead: Optional[Lead] = None
-    if lead_id is not None:
-        matched_lead = db.scalars(
-            select(Lead).options(selectinload(Lead.call_logs)).where(Lead.id == lead_id)
-        ).first()
-    elif phone_norm:
-        matched_lead = db.scalars(
-            select(Lead)
-            .options(selectinload(Lead.call_logs))
-            .where(Lead.phone_normalized == phone_norm)
-            .order_by(Lead.updated_at.desc(), Lead.id.desc())
-        ).first()
+    def _lookup_lead(sess: Session) -> Tuple[Optional[int], Optional[str]]:
+        row: Optional[Lead] = None
+        if lead_id is not None:
+            row = sess.scalars(select(Lead).where(Lead.id == lead_id)).first()
+        elif phone_norm:
+            row = sess.scalars(
+                select(Lead)
+                .where(Lead.phone_normalized == phone_norm)
+                .order_by(Lead.updated_at.desc(), Lead.id.desc())
+            ).first()
+        return (row.id, row.business_name) if row else (None, None)
+
+    if session_factory is not None:
+        with session_factory() as lookup_db:
+            initial_lead_id, initial_lead_name = _lookup_lead(lookup_db)
+    elif db is not None:
+        initial_lead_id, initial_lead_name = _lookup_lead(db)
+    else:
+        initial_lead_id, initial_lead_name = (None, None)
+
+    if progress_cb:
+        progress_cb(20, "Preparing & compressing audio...")
 
     raw_mime_type = _resolve_mime(original_filename, content_type)
     final_path, mime_type, resolved_filename = _transcode_file_to_mp3_if_needed(
@@ -402,15 +469,28 @@ def _process_audio_pipeline_from_file(
     inline_bytes = final_path.read_bytes() if final_size <= 15 * 1024 * 1024 else None
 
     try:
-        ai_data = _run_gemini_audio_analysis(
-            audio_bytes=inline_bytes,
-            audio_path=None if inline_bytes is not None else final_path,
-            mime_type=mime_type,
-            tz_offset_minutes=tz_offset_minutes,
-            mode=mode,
-            caller_phone=cleaned_phone,
-            existing_lead_name=matched_lead.business_name if matched_lead else None,
-        )
+        try:
+            ai_data = _run_gemini_audio_analysis(
+                audio_bytes=inline_bytes,
+                audio_path=None if inline_bytes is not None else final_path,
+                mime_type=mime_type,
+                tz_offset_minutes=tz_offset_minutes,
+                mode=mode,
+                caller_phone=cleaned_phone,
+                existing_lead_name=initial_lead_name,
+                progress_cb=progress_cb,
+            )
+        except TypeError:
+            # Backward compatibility for unit test monkeypatches without progress_cb kwarg
+            ai_data = _run_gemini_audio_analysis(
+                audio_bytes=inline_bytes,
+                audio_path=None if inline_bytes is not None else final_path,
+                mime_type=mime_type,
+                tz_offset_minutes=tz_offset_minutes,
+                mode=mode,
+                caller_phone=cleaned_phone,
+                existing_lead_name=initial_lead_name,
+            )
     except HTTPException:
         raise
     except Exception as exc:
@@ -425,18 +505,11 @@ def _process_audio_pipeline_from_file(
     def _s(val: Any) -> str:
         return str(val).strip() if val is not None else ""
 
+    if progress_cb:
+        progress_cb(90, "Saving lead & call analysis to database...")
+
     is_business = bool(ai_data.get("is_business_call", True))
     extracted_phone = _s(ai_data.get("phone")) or cleaned_phone
-    if not matched_lead and extracted_phone:
-        ext_norm = normalize_phone(extracted_phone)
-        if len(ext_norm) >= 7:
-            matched_lead = db.scalars(
-                select(Lead)
-                .options(selectinload(Lead.call_logs))
-                .where(Lead.phone_normalized == ext_norm)
-                .order_by(Lead.updated_at.desc(), Lead.id.desc())
-            ).first()
-
     business_name = _s(ai_data.get("business_name")) or None
     contact_person = _s(ai_data.get("contact_person")) or None
     summary = _s(ai_data.get("summary"))
@@ -452,13 +525,27 @@ def _process_audio_pipeline_from_file(
         if dur_label not in call_note:
             call_note = f"[{dur_label}] {call_note}"
 
-    recording_row: Optional[CallRecording] = None
-    saved_lead_out: Optional[LeadOut] = None
+    def _persist_with_session(save_db: Session, keep_blob: bool) -> AIExtractionOut:
+        matched_lead: Optional[Lead] = None
+        if initial_lead_id is not None:
+            matched_lead = save_db.scalars(
+                select(Lead).options(selectinload(Lead.call_logs)).where(Lead.id == initial_lead_id)
+            ).first()
+        elif extracted_phone:
+            ext_norm = normalize_phone(extracted_phone)
+            if len(ext_norm) >= 7:
+                matched_lead = save_db.scalars(
+                    select(Lead)
+                    .options(selectinload(Lead.call_logs))
+                    .where(Lead.phone_normalized == ext_norm)
+                    .order_by(Lead.updated_at.desc(), Lead.id.desc())
+                ).first()
 
-    try:
+        recording_row: Optional[CallRecording] = None
+        saved_lead_out: Optional[LeadOut] = None
         should_store_row = is_business or force_save or not auto_save
         if should_store_row:
-            keep_audio = (not settings.auto_delete_audio) and (final_size <= 15_000_000)
+            keep_audio = keep_blob and (not settings.auto_delete_audio) and (final_size <= 15_000_000)
             blob_bytes = (
                 (inline_bytes if inline_bytes is not None else final_path.read_bytes())
                 if keep_audio
@@ -472,8 +559,8 @@ def _process_audio_pipeline_from_file(
                 transcript=transcript,
                 created_at=utc_now(),
             )
-            db.add(recording_row)
-            db.flush()
+            save_db.add(recording_row)
+            save_db.flush()
 
         if auto_save and (is_business or force_save):
             now = utc_now()
@@ -494,8 +581,8 @@ def _process_audio_pipeline_from_file(
                         created_at=now,
                         updated_at=now,
                     )
-                    db.add(matched_lead)
-                    db.flush()
+                    save_db.add(matched_lead)
+                    save_db.flush()
             else:
                 if lead_status:
                     matched_lead.status = lead_status
@@ -515,42 +602,65 @@ def _process_audio_pipeline_from_file(
                     note=call_note[:2000] if call_note else None,
                     created_at=now,
                 )
-                db.add(call_entry)
-                db.flush()
+                save_db.add(call_entry)
+                save_db.flush()
                 if recording_row is not None:
                     recording_row.call_log_id = call_entry.id
                     recording_row.lead_id = matched_lead.id
-                db.commit()
-                db.refresh(matched_lead)
+                save_db.commit()
+                save_db.refresh(matched_lead)
                 saved_lead_out = LeadOut.model_validate(matched_lead)
             else:
-                db.commit()
+                save_db.commit()
         elif recording_row is not None:
-            db.commit()
-            db.refresh(recording_row)
-    except Exception as exc:
-        db.rollback()
-        logger.exception("Failed saving AI call analysis to database.")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Could not save call analysis ({type(exc).__name__}).",
+            save_db.commit()
+            save_db.refresh(recording_row)
+
+        return AIExtractionOut(
+            is_business_call=is_business,
+            business_name=business_name or (matched_lead.business_name if matched_lead else None),
+            contact_person=contact_person or (matched_lead.contact_person if matched_lead else None),
+            phone=extracted_phone,
+            summary=summary,
+            call_note=call_note,
+            call_outcome=outcome,  # type: ignore[arg-type]
+            status=lead_status,  # type: ignore[arg-type]
+            next_follow_up_at=next_follow_up,
+            transcript=transcript,
+            recording_id=recording_row.id if recording_row else None,
+            matched_lead=LeadSummaryRef.model_validate(matched_lead) if matched_lead else None,
+            saved_lead=saved_lead_out,
+            skipped_reason=None if (is_business or not auto_save or force_save) else "AI classified this as a non-business/personal call.",
         )
 
-    return AIExtractionOut(
-        is_business_call=is_business,
-        business_name=business_name or (matched_lead.business_name if matched_lead else None),
-        contact_person=contact_person or (matched_lead.contact_person if matched_lead else None),
-        phone=extracted_phone,
-        summary=summary,
-        call_note=call_note,
-        call_outcome=outcome,  # type: ignore[arg-type]
-        status=lead_status,  # type: ignore[arg-type]
-        next_follow_up_at=next_follow_up,
-        transcript=transcript,
-        recording_id=recording_row.id if recording_row else None,
-        matched_lead=LeadSummaryRef.model_validate(matched_lead) if matched_lead else None,
-        saved_lead=saved_lead_out,
-        skipped_reason=None if (is_business or not auto_save or force_save) else "AI classified this as a non-business/personal call.",
+    last_save_exc: Optional[Exception] = None
+    for attempt_idx, keep_blob in enumerate((True, False)):
+        try:
+            if session_factory is not None:
+                with session_factory() as fresh_db:
+                    return _persist_with_session(fresh_db, keep_blob=keep_blob)
+            if db is not None:
+                return _persist_with_session(db, keep_blob=keep_blob)
+        except OperationalError as exc:
+            last_save_exc = exc
+            logger.warning("Transient DB OperationalError on save attempt %s (keep_blob=%s): %s", attempt_idx + 1, keep_blob, exc)
+            if db is not None and session_factory is None:
+                db.rollback()
+            continue
+        except Exception as exc:
+            last_save_exc = exc
+            if db is not None and session_factory is None:
+                db.rollback()
+            logger.exception("Failed saving AI call analysis to database.")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Could not save call analysis ({type(exc).__name__}).",
+            )
+
+    logger.error("Failed saving AI call analysis after retry: %s", last_save_exc)
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"Could not save call analysis ({type(last_save_exc).__name__ if last_save_exc else 'OperationalError'}).",
     )
 
 
@@ -570,6 +680,7 @@ def _run_background_job(
 ) -> None:
     session_factory = get_session_factory()
     try:
+        _set_job_progress(job_id, 10, "Starting audio processing...")
         with session_factory() as db:
             job = db.get(AIJob, job_id)
             if job is None:
@@ -578,37 +689,45 @@ def _run_background_job(
             job.updated_at = utc_now()
             db.commit()
 
-            try:
-                result = _process_audio_pipeline_from_file(
-                    db=db,
-                    raw_path=raw_path,
-                    workdir=workdir,
-                    original_filename=original_filename,
-                    content_type=content_type,
-                    phone=phone,
-                    lead_id=lead_id,
-                    duration_seconds=duration_seconds,
-                    tz_offset_minutes=tz_offset_minutes,
-                    auto_save=auto_save,
-                    force_save=force_save,
-                    mode=mode,
-                )
-                job.status = "completed"
-                job.result_json = result.model_dump_json()
-                job.error_detail = None
-                job.updated_at = utc_now()
-                db.commit()
-            except HTTPException as exc:
-                db.rollback()
+        try:
+            result = _process_audio_pipeline_from_file(
+                db=None,
+                raw_path=raw_path,
+                workdir=workdir,
+                original_filename=original_filename,
+                content_type=content_type,
+                phone=phone,
+                lead_id=lead_id,
+                duration_seconds=duration_seconds,
+                tz_offset_minutes=tz_offset_minutes,
+                auto_save=auto_save,
+                force_save=force_save,
+                mode=mode,
+                session_factory=session_factory,
+                progress_cb=lambda pct, stage: _set_job_progress(job_id, pct, stage),
+            )
+            _set_job_progress(job_id, 100, "Completed!")
+            with session_factory() as db:
+                job = db.get(AIJob, job_id)
+                if job:
+                    job.status = "completed"
+                    job.result_json = result.model_dump_json()
+                    job.error_detail = None
+                    job.updated_at = utc_now()
+                    db.commit()
+        except HTTPException as exc:
+            _set_job_progress(job_id, 0, "Failed")
+            with session_factory() as db:
                 job = db.get(AIJob, job_id)
                 if job:
                     job.status = "failed"
                     job.error_detail = str(exc.detail)
                     job.updated_at = utc_now()
                     db.commit()
-            except Exception as exc:
-                db.rollback()
-                logger.exception("Background AI job %s failed.", job_id)
+        except Exception as exc:
+            _set_job_progress(job_id, 0, "Failed")
+            logger.exception("Background AI job %s failed.", job_id)
+            with session_factory() as db:
                 job = db.get(AIJob, job_id)
                 if job:
                     job.status = "failed"
@@ -641,6 +760,7 @@ async def create_ai_job(
     db.add(job)
     db.commit()
     db.refresh(job)
+    _set_job_progress(job.id, 5, "Queued on server...")
 
     worker = threading.Thread(
         target=_run_background_job,
@@ -684,9 +804,13 @@ def get_ai_job_status(job_id: int, db: Session = Depends(get_db)) -> AIJobStatus
     if job.status == "completed" and job.result_json:
         parsed_result = AIExtractionOut.model_validate_json(job.result_json)
 
+    progress_pct, stage = _get_job_progress(job.id, job.status)
+
     return AIJobStatusOut(
         job_id=job.id,
         status=job.status,
+        progress_pct=progress_pct,
+        stage=stage,
         error_detail=job.error_detail,
         result=parsed_result,
     )
@@ -711,7 +835,7 @@ async def analyze_audio(
     try:
         return await run_in_threadpool(
             _process_audio_pipeline_from_file,
-            db=db,
+            db=None,
             raw_path=raw_path,
             workdir=workdir,
             original_filename=audio.filename,
@@ -723,6 +847,7 @@ async def analyze_audio(
             auto_save=auto_save,
             force_save=force_save,
             mode=mode,
+            session_factory=get_session_factory(),
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

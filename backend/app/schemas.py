@@ -296,6 +296,8 @@ class AIJobCreateOut(BaseModel):
 class AIJobStatusOut(BaseModel):
     job_id: int
     status: str
+    progress_pct: int = 0
+    stage: Optional[str] = None
     error_detail: Optional[str] = None
     result: Optional[AIExtractionOut] = None
 
