@@ -131,7 +131,17 @@ export function LeadDetail({
   }
 
   const activeCache = translatedMap[`${cacheVersion}:${viewLang}`];
-  const displaySummary = (activeCache && activeCache.summary) || lead.summary;
+  const sanitizeGuDisplay = (text?: string | null) =>
+    text
+      ? text
+          .normalize("NFC")
+          .replace(/\u25cc|\ufeff|\u200b/g, "")
+          .replace(/\u0acd{2,}/g, "\u0acd")
+          .replace(/([\u0abe-\u0acd])\1+/g, "$1")
+          .replace(/\u0acd(?=[\u0abe-\u0acc])/g, "")
+          .replace(/([\u0abe-\u0acc])\u0acd/g, "$1")
+      : text;
+  const displaySummary = sanitizeGuDisplay((activeCache && activeCache.summary) || lead.summary);
 
   const sortedAscCalls = [...(lead.call_logs || [])].sort(
     (a, b) => new Date(a.called_at).getTime() - new Date(b.called_at).getTime()

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1270,6 +1271,22 @@ def delete_recording_audio(recording_id: int, db: Session = Depends(get_db)) -> 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _sanitize_gujarati_unicode(text: str) -> str:
+    """Clean stray combining marks, dotted circles, and invalid halant+vowel sequences."""
+    if not text:
+        return text
+    cleaned = unicodedata.normalize("NFC", text)
+    # Remove literal dotted circle placeholder & invisible BOM/ZWSP artifacts
+    cleaned = cleaned.replace("\u25cc", "").replace("\ufeff", "").replace("\u200b", "")
+    # Collapse repeated consecutive viramas or repeated identical Gujarati matras
+    cleaned = re.sub(r"\u0acd{2,}", "\u0acd", cleaned)
+    cleaned = re.sub(r"([\u0abe-\u0acd])\1+", r"\1", cleaned)
+    # Remove stray virama (halant) adjacent to a Gujarati vowel sign (matra)
+    cleaned = re.sub(r"\u0acd(?=[\u0abe-\u0acc])", "", cleaned)
+    cleaned = re.sub(r"(?<=[\u0abe-\u0acc])\u0acd", "", cleaned)
+    return cleaned
+
+
 def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
     from google import genai
 
@@ -1298,7 +1315,7 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
         return texts
 
     lang_desc = (
-        "natural, pure, simple Gujarati (ગુજરાતી લિપિમાં). Never use Hindi words like 'કલ'; always use pure Gujarati words like 'કાલે'. Avoid robotic openings like 'કોલ કરનાર વ્યક્તિ...'"
+        "natural, pure, simple Gujarati (ગુજરાતી લિપિમાં) using valid standard Gujarati Unicode ONLY — never mix Devanagari characters, broken matras, or stray virama (્) before vowel signs. Never use Hindi words like 'કલ'; always use pure Gujarati words like 'કાલે'. Avoid robotic openings like 'કોલ કરનાર વ્યક્તિ...'"
         if target_lang == "gu"
         else "crisp, clear, action-oriented CRM English. Avoid robotic openings like 'The caller discusses...'"
     )
@@ -1363,6 +1380,8 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
             if isinstance(out, list) and len(out) > 0:
                 for i, (t_idx, l_idx, orig_line) in enumerate(line_refs):
                     translated_line = str(out[i]).strip() if i < len(out) else orig_line
+                    if target_lang == "gu":
+                        translated_line = _sanitize_gujarati_unicode(translated_line)
                     if orig_line.lstrip().startswith("•") and not translated_line.startswith("•"):
                         translated_line = f"• {translated_line}"
                     split_texts[t_idx][l_idx] = translated_line
