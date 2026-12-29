@@ -1037,9 +1037,10 @@ export default function App() {
                       if (stalledMs > 12_000) {
                         setApkUpdateStatus(
                           lastBytes === 0
-                            ? "Download did not start (slow network or blocked). Tap 'Download APK in Browser' below for fast install."
-                            : "Download stalled on slow connection. Tap 'Download APK in Browser' below or wait a moment."
+                            ? "Download did not start. Tap 'Download APK in Browser' below for instant install."
+                            : "Download stalled on slow connection. Tap 'Download APK in Browser' below."
                         );
+                        setApkUpdating(false);
                       }
                       return;
                     }
@@ -1057,7 +1058,8 @@ export default function App() {
                   }, 1000);
 
                   try {
-                    const res = await installNativeApkUpdate(availableApkUpdate.apkUrl);
+                    const proxyApkUrl = `${API_BASE_URL}/api/app-version/download`;
+                    const res = await installNativeApkUpdate(proxyApkUrl);
                     if (res?.needsInstallPermission) {
                       setApkProgress(null);
                       setApkUpdateStatus(

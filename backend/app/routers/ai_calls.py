@@ -1438,3 +1438,53 @@ def get_latest_app_version() -> dict:
         pass
 
     return fallback
+
+
+@router.get("/api/app-version/download")
+def download_latest_apk():
+    """Proxy-stream latest Android APK from GitHub Releases for reliable mobile downloads."""
+    settings = get_settings()
+    repo = settings.github_repo
+    apk_url = f"https://github.com/{repo}/releases/download/latest/ascii-leaddesk.apk"
+    req = urllib.request.Request(
+        apk_url,
+        headers={
+            "User-Agent": "ASCII-LeadDesk-API/1.0",
+            "Accept": "application/vnd.android.package-archive,*/*",
+        },
+    )
+    try:
+        upstream = urllib.request.urlopen(req, timeout=30)
+    except Exception as exc:
+        logger.warning("APK proxy fetch failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not fetch APK from GitHub Releases right now.",
+        )
+
+    headers = {
+        "Content-Disposition": 'attachment; filename="ascii-leaddesk.apk"',
+        "Cache-Control": "no-store",
+    }
+    content_length = upstream.headers.get("Content-Length")
+    if content_length:
+        headers["Content-Length"] = content_length
+
+    def _iter_chunks():
+        try:
+            while True:
+                chunk = upstream.read(65_536)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        _iter_chunks(),
+        media_type="application/vnd.android.package-archive",
+        headers=headers,
+    )
