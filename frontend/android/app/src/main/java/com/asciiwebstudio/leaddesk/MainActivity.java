@@ -21,25 +21,6 @@ public class MainActivity extends BridgeActivity {
         captureVoiceIntent(intent);
     }
 
-    @Override
-    public void onPause() {
-        // Pause WebView JS timers when app is minimized or screen is off to stop background battery drain
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            getBridge().getWebView().onPause();
-            getBridge().getWebView().pauseTimers();
-        }
-        super.onPause();
-    }
-
-    @Override
-    public void onResume() {
-        super.onResume();
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            getBridge().getWebView().resumeTimers();
-            getBridge().getWebView().onResume();
-        }
-    }
-
     private void captureVoiceIntent(Intent intent) {
         if (intent == null) return;
         String phone = intent.getStringExtra("voice_phone");
