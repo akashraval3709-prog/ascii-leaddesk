@@ -1003,9 +1003,17 @@ export default function App() {
                   setApkProgress({ percent: 2, phase: "downloading" });
 
                   let receivedNativeEvent = false;
+                  let lastRealProgressAt = Date.now();
+                  let lastBytes = 0;
+
                   const unsub = onApkDownloadProgress((ev) => {
                     if (typeof ev?.percent !== "number" || ev.percent <= 0) return;
                     receivedNativeEvent = true;
+                    const curBytes = ev.downloadedBytes || 0;
+                    if (curBytes > lastBytes || ev.phase === "installing") {
+                      lastBytes = curBytes;
+                      lastRealProgressAt = Date.now();
+                    }
                     const sizeLabel =
                       ev.downloadedBytes && ev.totalBytes && ev.totalBytes > 0
                         ? `${(ev.downloadedBytes / (1024 * 1024)).toFixed(1)}/${(
@@ -1022,9 +1030,19 @@ export default function App() {
                     });
                   });
 
-                  // Smooth fallback progress ticker for older APKs without progress events
+                  // Monitor stalls + fallback ticker for older APKs without progress events
                   const fallbackTimer = window.setInterval(() => {
-                    if (receivedNativeEvent) return;
+                    if (receivedNativeEvent) {
+                      const stalledMs = Date.now() - lastRealProgressAt;
+                      if (stalledMs > 12_000) {
+                        setApkUpdateStatus(
+                          lastBytes === 0
+                            ? "Download did not start (slow network or blocked). Tap 'Download APK in Browser' below for fast install."
+                            : "Download stalled on slow connection. Tap 'Download APK in Browser' below or wait a moment."
+                        );
+                      }
+                      return;
+                    }
                     setApkProgress((prev) => {
                       if (!prev) return { percent: 8, phase: "downloading" };
                       if (prev.percent >= 95) return prev;
@@ -1033,10 +1051,10 @@ export default function App() {
                       return {
                         ...prev,
                         percent: nextPct,
-                        sizeLabel: `${((nextPct / 100) * 4.9).toFixed(1)}/4.9 MB`,
+                        sizeLabel: `${((nextPct / 100) * 4.7).toFixed(1)}/4.7 MB`,
                       };
                     });
-                  }, 200);
+                  }, 1000);
 
                   try {
                     const res = await installNativeApkUpdate(availableApkUpdate.apkUrl);
