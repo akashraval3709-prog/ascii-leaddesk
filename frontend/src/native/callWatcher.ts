@@ -55,6 +55,7 @@ interface CallWatcherPlugin {
   syncClientPhones: (opts: { clients: { id: number; business_name: string; phone: string }[] }) => Promise<void>;
   setRecordingFolder: (opts: { path: string }) => Promise<{ path: string; fileCount: number }>;
   setBackendBaseUrl: (opts: { url: string }) => Promise<void>;
+  setAuthToken?: (opts: { token: string }) => Promise<void>;
   getPendingVoicePrompt: () => Promise<{ phone?: string; leadId?: number; filePath?: string } | null>;
   listRecentRecordings: (opts: { limit: number }) => Promise<{ recordings: RecentRecordingItem[] }>;
   readRecordingFile: (opts: { path: string }) => Promise<{
@@ -299,6 +300,16 @@ export async function installNativeApkUpdate(url: string): Promise<ApkInstallRes
   const plugin = getCallWatcherPlugin();
   if (!plugin) return null;
   return await plugin.downloadAndInstallApk({ url });
+}
+
+export async function syncAuthTokenToAndroid(token: string): Promise<void> {
+  const plugin = getCallWatcherPlugin();
+  if (!plugin || !plugin.setAuthToken) return;
+  try {
+    await plugin.setAuthToken({ token });
+  } catch {
+    // ignore on older APK builds
+  }
 }
 
 export function onApkDownloadProgress(

@@ -20,6 +20,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload
 
+from app.auth import get_current_user
 from app.config import get_settings
 from app.database import get_db, get_session_factory
 from app.models import CALL_OUTCOMES, LEAD_STATUSES, AIJob, CallLog, CallRecording, Lead
@@ -1101,7 +1102,7 @@ def _run_background_job(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-@router.post("/api/ai/jobs", response_model=AIJobCreateOut, status_code=status.HTTP_202_ACCEPTED)
+@router.post("/api/ai/jobs", response_model=AIJobCreateOut, status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(get_current_user)])
 async def create_ai_job(
     audio: UploadFile = File(...),
     phone: Optional[str] = Form(default=None),
@@ -1148,7 +1149,7 @@ async def create_ai_job(
     return AIJobCreateOut(job_id=job.id, status="queued")
 
 
-@router.get("/api/ai/jobs/{job_id}", response_model=AIJobStatusOut)
+@router.get("/api/ai/jobs/{job_id}", response_model=AIJobStatusOut, dependencies=[Depends(get_current_user)])
 def get_ai_job_status(job_id: int, db: Session = Depends(get_db)) -> AIJobStatusOut:
     """Poll status and extracted result for a background AI audio job."""
     job = db.get(AIJob, job_id)
@@ -1179,7 +1180,7 @@ def get_ai_job_status(job_id: int, db: Session = Depends(get_db)) -> AIJobStatus
     )
 
 
-@router.post("/api/ai/analyze-audio", response_model=AIExtractionOut)
+@router.post("/api/ai/analyze-audio", response_model=AIExtractionOut, dependencies=[Depends(get_current_user)])
 async def analyze_audio(
     audio: UploadFile = File(...),
     phone: Optional[str] = Form(default=None),
@@ -1216,7 +1217,7 @@ async def analyze_audio(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-@router.get("/api/recordings/stats")
+@router.get("/api/recordings/stats", dependencies=[Depends(get_current_user)])
 def get_recording_stats(db: Session = Depends(get_db)) -> dict:
     """Return count and total bytes of stored audio recordings."""
     count = db.scalar(
@@ -1230,7 +1231,7 @@ def get_recording_stats(db: Session = Depends(get_db)) -> dict:
     return {"count": int(count), "total_bytes": int(total_bytes)}
 
 
-@router.delete("/api/recordings")
+@router.delete("/api/recordings", dependencies=[Depends(get_current_user)])
 def purge_all_recordings(db: Session = Depends(get_db)) -> dict:
     """Clear all stored audio blobs while preserving leads, call logs, and transcripts."""
     res = db.execute(
@@ -1242,7 +1243,7 @@ def purge_all_recordings(db: Session = Depends(get_db)) -> dict:
     return {"purged": int(res.rowcount or 0)}
 
 
-@router.get("/api/recordings/{recording_id}")
+@router.get("/api/recordings/{recording_id}", dependencies=[Depends(get_current_user)])
 def stream_recording(recording_id: int, db: Session = Depends(get_db)):
     """Stream stored call audio for playback during verification."""
     rec = db.get(CallRecording, recording_id)
@@ -1259,7 +1260,7 @@ def stream_recording(recording_id: int, db: Session = Depends(get_db)):
     )
 
 
-@router.delete("/api/recordings/{recording_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/api/recordings/{recording_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(get_current_user)])
 def delete_recording_audio(recording_id: int, db: Session = Depends(get_db)) -> Response:
     """Clear stored audio bytes while keeping the call log & transcript."""
     rec = db.get(CallRecording, recording_id)
@@ -1396,7 +1397,7 @@ def _translate_texts_sync(texts: List[str], target_lang: str) -> List[str]:
     return texts
 
 
-@router.post("/api/ai/translate", response_model=AITranslateOut)
+@router.post("/api/ai/translate", response_model=AITranslateOut, dependencies=[Depends(get_current_user)])
 async def translate_crm_texts(payload: AITranslateIn) -> AITranslateOut:
     """Translate CRM summaries, call notes, or transcripts between English and Gujarati."""
     translated = await run_in_threadpool(

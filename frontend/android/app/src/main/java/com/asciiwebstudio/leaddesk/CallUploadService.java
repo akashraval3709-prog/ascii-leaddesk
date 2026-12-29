@@ -23,6 +23,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class CallUploadService extends Service {
@@ -49,12 +50,14 @@ public class CallUploadService extends Service {
         final int leadId = intent.getIntExtra("lead_id", -1);
         final int resultNotifId = intent.getIntExtra("notif_id", 9822);
 
-        Executors.newSingleThreadExecutor().execute(() -> {
+        final ExecutorService exec = Executors.newSingleThreadExecutor();
+        exec.execute(() -> {
             try {
                 uploadAndPollJob(phone, duration, filePath, leadId, resultNotifId);
             } finally {
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf(startId);
+                exec.shutdown();
             }
         });
 
@@ -88,6 +91,11 @@ public class CallUploadService extends Service {
 
         String boundary = "----LeadDeskBoundary" + System.currentTimeMillis();
         String baseUrl = CallStore.getBackendUrl(this);
+        String authToken = CallStore.getAuthToken(this);
+        if (authToken == null || authToken.isEmpty()) {
+            notifyErrorWithRetry(resultNotifId, phone, leadId, filePath, "Login Required", "Open ASCII LeadDesk and log in first to sync calls.");
+            return;
+        }
         String createJobUrl = baseUrl + "/api/ai/jobs";
 
         // Wake Render free server cleanly before streaming upload
@@ -112,6 +120,7 @@ public class CallUploadService extends Service {
                 conn.setConnectTimeout(45_000);
                 conn.setReadTimeout(120_000);
                 conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+                conn.setRequestProperty("Authorization", "Bearer " + authToken);
 
                 int tzMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000;
 
@@ -173,11 +182,15 @@ public class CallUploadService extends Service {
 
         updateForeground("AI analyzing call recording...");
 
-        // Poll GET /api/ai/jobs/{jobId} every 3 seconds (up to 15 minutes for long calls)
+        // Adaptive polling saves battery & mobile radio wakeups on long calls (up to ~10 min)
         String pollUrl = baseUrl + "/api/ai/jobs/" + jobId;
-        for (int i = 0; i < 300; i++) {
+        long startMs = System.currentTimeMillis();
+        long maxWaitMs = 600_000L;
+        while ((System.currentTimeMillis() - startMs) < maxWaitMs) {
+            long elapsed = System.currentTimeMillis() - startMs;
+            long sleepMs = elapsed < 30_000L ? 3_000L : (elapsed < 120_000L ? 6_000L : 12_000L);
             try {
-                Thread.sleep(3000L);
+                Thread.sleep(sleepMs);
             } catch (InterruptedException ignored) {
                 break;
             }
@@ -186,6 +199,7 @@ public class CallUploadService extends Service {
             try {
                 pollConn = (HttpURLConnection) new URL(pollUrl).openConnection();
                 pollConn.setRequestMethod("GET");
+                pollConn.setRequestProperty("Authorization", "Bearer " + authToken);
                 pollConn.setConnectTimeout(15_000);
                 pollConn.setReadTimeout(15_000);
                 int code = pollConn.getResponseCode();

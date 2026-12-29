@@ -46,6 +46,11 @@ class Settings:
         self.auto_delete_audio: bool = _parse_bool(os.getenv("AUTO_DELETE_AUDIO"), default=False)
         self.max_audio_mb: int = max(1, min(200, int(os.getenv("MAX_AUDIO_MB", "100") or "100")))
         self.github_repo: str = os.getenv("GITHUB_REPO", "akashraval3709-prog/ascii-leaddesk").strip()
+        self.jwt_secret: str = os.getenv("JWT_SECRET", "").strip()
+        self.jwt_expire_days: int = max(1, min(365, int(os.getenv("JWT_EXPIRE_DAYS", "30") or "30")))
+        self.resend_api_key: str = os.getenv("RESEND_API_KEY", "").strip()
+        self.brevo_api_key: str = os.getenv("BREVO_API_KEY", "").strip()
+        self.email_from: str = os.getenv("EMAIL_FROM", "ASCII LeadDesk <onboarding@resend.dev>").strip()
 
 
 @lru_cache(maxsize=1)

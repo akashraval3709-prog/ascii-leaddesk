@@ -1,17 +1,19 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.auth import get_current_user
 from app.config import get_settings
 from app.database import Base, get_engine, get_session_factory
 from app.models import AIJob
 from app.routers.ai_calls import router as ai_calls_router
+from app.routers.auth import router as auth_router
 from app.routers.ignore_list import router as ignore_list_router
 from app.routers.leads import router as leads_router
 from app.utils import utc_now
@@ -61,7 +63,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept"],
+        allow_headers=["Content-Type", "Accept", "Authorization"],
     )
 
     @app.exception_handler(RequestValidationError)
@@ -124,8 +126,9 @@ def create_app() -> FastAPI:
                 },
             )
 
-    app.include_router(leads_router)
-    app.include_router(ignore_list_router)
+    app.include_router(auth_router)
+    app.include_router(leads_router, dependencies=[Depends(get_current_user)])
+    app.include_router(ignore_list_router, dependencies=[Depends(get_current_user)])
     app.include_router(ai_calls_router)
     return app
 

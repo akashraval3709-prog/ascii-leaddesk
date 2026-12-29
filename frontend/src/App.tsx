@@ -9,22 +9,28 @@ import {
 } from "lucide-react";
 import {
   API_BASE_URL,
+  AuthUser,
   bulkImportIgnoredNumbers,
+  clearAuthSession,
   createLead,
   deleteLead,
   fetchIgnoreList,
   fetchLatestAppVersion,
   fetchLeads,
+  getAuthToken,
   getPendingCount,
+  getStoredAuthUser,
   LatestAppVersionInfo,
   loadCachedLeads,
   logLeadCall,
   mergeNativeIgnoreList,
+  setOnUnauthorizedHandler,
   syncPendingMutations,
   updateLead,
 } from "./api/client";
 import { AIVoiceModal } from "./components/AIVoiceModal";
 import { AppSetupView } from "./components/AppSetupView";
+import { AuthScreen } from "./components/AuthScreen";
 import { BottomNav } from "./components/BottomNav";
 import { CallLogModal } from "./components/CallLogModal";
 import { ExportSettingsView } from "./components/ExportSettingsView";
@@ -44,6 +50,7 @@ import {
   isAndroidNativeApp,
   onApkDownloadProgress,
   setNativeBackendUrl,
+  syncAuthTokenToAndroid,
   syncClientsToAndroid,
   syncIgnoreListToAndroid,
 } from "./native/callWatcher";
@@ -57,6 +64,8 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 export default function App() {
+  const [authToken, setAuthToken] = useState<string | null>(() => getAuthToken());
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => getStoredAuthUser());
   const [leads, setLeads] = useState<Lead[]>(() => loadCachedLeads());
   const [loading, setLoading] = useState(() => loadCachedLeads().length === 0);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -101,6 +110,7 @@ export default function App() {
   }, []);
 
   const refreshLeads = useCallback(async (syncFirst = false) => {
+    if (!authToken) return;
     setLoadError(null);
     try {
       if (syncFirst && getPendingCount() > 0) {
@@ -121,11 +131,36 @@ export default function App() {
       setIsSyncing(false);
       setLoading(false);
     }
-  }, [showToast]);
+  }, [authToken, showToast]);
+
+  const handleLogout = useCallback(() => {
+    clearAuthSession();
+    setAuthToken(null);
+    setCurrentUser(null);
+    setMobileDetailOpen(false);
+    if (isAndroidNativeApp()) {
+      syncAuthTokenToAndroid("");
+    }
+  }, []);
 
   useEffect(() => {
+    setOnUnauthorizedHandler(() => {
+      handleLogout();
+      showToast("Session expired. Please log in again.");
+    });
+    return () => setOnUnauthorizedHandler(null);
+  }, [handleLogout, showToast]);
+
+  useEffect(() => {
+    if (authToken && isAndroidNativeApp()) {
+      syncAuthTokenToAndroid(authToken);
+    }
+  }, [authToken]);
+
+  useEffect(() => {
+    if (!authToken) return;
     refreshLeads(true);
-  }, [refreshLeads]);
+  }, [authToken, refreshLeads]);
 
   // Auto-sync when browser regains connectivity
   useEffect(() => {
@@ -467,6 +502,21 @@ export default function App() {
   const showMasterDetail =
     activeTab === "today" || activeTab === "all" || activeTab === "archive";
 
+  if (!authToken) {
+    return (
+      <AuthScreen
+        onAuthenticated={(user, token) => {
+          setCurrentUser(user);
+          setAuthToken(token);
+          if (isAndroidNativeApp()) {
+            syncAuthTokenToAndroid(token);
+          }
+          showToast(`Welcome, ${user.name}!`);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] pb-24 lg:pb-8">
       <TopBar
@@ -492,6 +542,8 @@ export default function App() {
         isSyncing={isSyncing}
         onSyncNow={() => refreshLeads(true)}
         notificationsEnabled={notificationsEnabled}
+        userName={currentUser?.name}
+        onLogout={handleLogout}
       />
 
       {/* Toast notification */}

@@ -443,13 +443,22 @@ public class CallWatcherPlugin extends Plugin {
         }
         Intent svc = new Intent(getContext(), CallUploadService.class);
         svc.putExtra("phone", phone != null ? phone : "");
-        svc.putExtra("durationSeconds", duration);
-        svc.putExtra("filePath", f.getAbsolutePath());
-        svc.putExtra("leadId", -1);
-        svc.putExtra("notifId", (int) (System.currentTimeMillis() & 0xffff));
+        svc.putExtra("duration_seconds", duration);
+        svc.putExtra("file_path", f.getAbsolutePath());
+        svc.putExtra("lead_id", -1);
+        svc.putExtra("notif_id", (int) (System.currentTimeMillis() & 0xffff));
         ContextCompat.startForegroundService(getContext(), svc);
         JSObject out = new JSObject();
         out.put("started", true);
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void setAuthToken(PluginCall call) {
+        String token = call.getString("token", "");
+        CallStore.setAuthToken(getContext(), token != null ? token : "");
+        JSObject out = new JSObject();
+        out.put("saved", true);
         call.resolve(out);
     }
 

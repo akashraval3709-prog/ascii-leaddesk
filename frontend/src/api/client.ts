@@ -16,6 +16,61 @@ const CACHE_KEY = "ascii_leaddesk_leads_cache_v1";
 const PENDING_QUEUE_KEY = "ascii_leaddesk_pending_queue_v1";
 const DRAFT_KEY = "ascii_leaddesk_lead_draft_v1";
 const DEVICE_IGNORE_KEY = "ascii_leaddesk_device_ignore_list_v1";
+const AUTH_TOKEN_KEY = "ascii_leaddesk_auth_token_v1";
+const AUTH_USER_KEY = "ascii_leaddesk_auth_user_v1";
+
+export interface AuthUser {
+  id: number;
+  name: string;
+  email: string;
+}
+
+export interface AuthResponse {
+  access_token: string;
+  token_type: string;
+  user: AuthUser;
+}
+
+let onUnauthorizedCallback: (() => void) | null = null;
+
+export function setOnUnauthorizedHandler(cb: (() => void) | null): void {
+  onUnauthorizedCallback = cb;
+}
+
+export function getAuthToken(): string | null {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredAuthUser(): AuthUser | null {
+  try {
+    const raw = localStorage.getItem(AUTH_USER_KEY);
+    return raw ? (JSON.parse(raw) as AuthUser) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthSession(token: string, user: AuthUser): void {
+  try {
+    localStorage.setItem(AUTH_TOKEN_KEY, token);
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAuthSession(): void {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(AUTH_USER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function normalizePhoneTail(raw: string): string {
   const digits = (raw || "").replace(/\D/g, "");
@@ -151,14 +206,22 @@ export function saveLeadDraft(draft: Partial<LeadPayload> | null): void {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
+      ...authHeader,
       ...(init?.headers || {}),
     },
   });
+
+  if (response.status === 401 && !path.startsWith("/api/auth/login") && !path.startsWith("/api/auth/register")) {
+    clearAuthSession();
+    onUnauthorizedCallback?.();
+  }
 
   if (response.status === 204) {
     return undefined as T;
@@ -635,6 +698,10 @@ export async function analyzeAudioWithAI(params: {
   const startData = await new Promise<Record<string, unknown>>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_BASE_URL}/api/ai/jobs`);
+    const token = getAuthToken();
+    if (token) {
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    }
     xhr.timeout = 180_000;
 
     xhr.upload.onprogress = (ev) => {
@@ -679,9 +746,18 @@ export async function analyzeAudioWithAI(params: {
   const maxAttempts = 450; // up to ~11 minutes (450 * 1.5s)
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise((resolve) => setTimeout(resolve, 1500));
+    const token = getAuthToken();
     const pollResp = await fetch(`${API_BASE_URL}/api/ai/jobs/${jobId}`, {
-      headers: { Accept: "application/json" },
+      headers: {
+        Accept: "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
     });
+    if (pollResp.status === 401) {
+      clearAuthSession();
+      onUnauthorizedCallback?.();
+      throw new Error("Session expired. Please log in again.");
+    }
     if (!pollResp.ok) {
       if (pollResp.status >= 500) continue; // tolerate transient gateway blips while Render wakes
       throw new Error(`Failed checking AI job (${pollResp.status})`);
@@ -766,4 +842,50 @@ export async function translateTexts(
     }
   );
   return res.translations || texts;
+}
+
+export async function registerUser(
+  name: string,
+  email: string,
+  password: string
+): Promise<AuthResponse> {
+  const res = await requestJson<AuthResponse>("/api/auth/register", {
+    method: "POST",
+    body: JSON.stringify({ name, email, password }),
+  });
+  setAuthSession(res.access_token, res.user);
+  return res;
+}
+
+export async function loginUser(email: string, password: string): Promise<AuthResponse> {
+  const res = await requestJson<AuthResponse>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email, password }),
+  });
+  setAuthSession(res.access_token, res.user);
+  return res;
+}
+
+export async function fetchCurrentUser(): Promise<AuthUser> {
+  return requestJson<AuthUser>("/api/auth/me");
+}
+
+export async function requestPasswordResetOtp(
+  email: string
+): Promise<{ sent: boolean; message: string }> {
+  return requestJson<{ sent: boolean; message: string }>("/api/auth/forgot-password", {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function resetPasswordWithOtp(
+  email: string,
+  otp: string,
+  newPassword: string
+): Promise<{ reset: boolean; message: string }> {
+  return requestJson<{ reset: boolean; message: string }>("/api/auth/reset-password", {
+    method: "POST",
+    body: JSON.stringify({ email, otp, new_password: newPassword }),
+  });
 }

@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class CallReceiver extends BroadcastReceiver {
@@ -44,14 +45,16 @@ public class CallReceiver extends BroadcastReceiver {
         }
 
         final PendingResult pending = goAsync();
-        Executors.newSingleThreadExecutor().execute(() -> {
+        final ExecutorService exec = Executors.newSingleThreadExecutor();
+        exec.execute(() -> {
             try {
-                // Wait briefly for CallLog + Dialer recording file flush
-                Thread.sleep(2800L);
+                // Wait briefly for CallLog + Dialer recording file flush (4.5s safer for Oppo F15)
+                Thread.sleep(4500L);
                 handleCallEnded(context.getApplicationContext());
             } catch (Exception ignored) {
             } finally {
                 pending.finish();
+                exec.shutdown();
             }
         });
     }

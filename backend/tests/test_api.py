@@ -23,7 +23,95 @@ def setup_clean_app() -> TestClient:
     engine = get_engine()
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
-    return TestClient(create_app())
+    client = TestClient(create_app())
+    reg = client.post(
+        "/api/auth/register",
+        json={"name": "Akash Tester", "email": "akash@test.local", "password": "Password123!"},
+    )
+    assert reg.status_code == 201
+    token = reg.json()["access_token"]
+    client.headers.update({"Authorization": f"Bearer {token}"})
+    return client
+
+
+def test_auth_register_login_and_otp_reset():
+    engine = get_engine()
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    import app.routers.auth as auth_router
+
+    captured = {}
+    orig_send = auth_router.send_otp_email
+
+    def fake_send_otp(to_email: str, user_name: str, otp_code: str) -> None:
+        captured["email"] = to_email
+        captured["otp"] = otp_code
+
+    auth_router.send_otp_email = fake_send_otp
+    try:
+        with TestClient(create_app()) as client:
+            # Unauthenticated access blocked
+            assert client.get("/api/leads").status_code == 401
+            # Public health & app-version remain accessible
+            assert client.get("/health").status_code == 200
+
+            # Register
+            r = client.post(
+                "/api/auth/register",
+                json={"name": "Devid Patel", "email": "Devid@Example.com", "password": "oldpassword"},
+            )
+            assert r.status_code == 201
+            token = r.json()["access_token"]
+            assert r.json()["user"]["email"] == "devid@example.com"
+
+            # Duplicate email blocked
+            r_dup = client.post(
+                "/api/auth/register",
+                json={"name": "Devid 2", "email": "devid@example.com", "password": "oldpassword"},
+            )
+            assert r_dup.status_code == 409
+
+            # Wrong password blocked
+            assert client.post(
+                "/api/auth/login",
+                json={"email": "devid@example.com", "password": "wrong"},
+            ).status_code == 401
+
+            # /me with token
+            me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+            assert me.status_code == 200
+            assert me.json()["name"] == "Devid Patel"
+
+            # Forgot password -> OTP
+            fp = client.post("/api/auth/forgot-password", json={"email": "devid@example.com"})
+            assert fp.status_code == 200
+            assert len(captured["otp"]) == 6
+
+            # Wrong OTP fails
+            assert client.post(
+                "/api/auth/reset-password",
+                json={"email": "devid@example.com", "otp": "000000", "new_password": "newpassword123"},
+            ).status_code == 400
+
+            # Correct OTP resets password
+            rp = client.post(
+                "/api/auth/reset-password",
+                json={"email": "devid@example.com", "otp": captured["otp"], "new_password": "newpassword123"},
+            )
+            assert rp.status_code == 200
+
+            # Old password fails, new password succeeds
+            assert client.post(
+                "/api/auth/login",
+                json={"email": "devid@example.com", "password": "oldpassword"},
+            ).status_code == 401
+            ok_login = client.post(
+                "/api/auth/login",
+                json={"email": "devid@example.com", "password": "newpassword123"},
+            )
+            assert ok_login.status_code == 200
+    finally:
+        auth_router.send_otp_email = orig_send
 
 
 def test_health_and_crud_flow():
@@ -154,10 +242,9 @@ def test_validation_and_cors():
 def test_seed_script():
     from seed import seed_sample_leads
 
-    setup_clean_app()
-    count = seed_sample_leads()
-    assert count == 7
-    with TestClient(create_app()) as client:
+    with setup_clean_app() as client:
+        count = seed_sample_leads()
+        assert count == 7
         resp = client.get("/api/leads")
         assert resp.status_code == 200
         assert len(resp.json()) == 7

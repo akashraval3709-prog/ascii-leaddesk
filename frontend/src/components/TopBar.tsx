@@ -1,4 +1,4 @@
-import { Bell, Mic, Plus, RefreshCw, Search, WifiOff, X } from "lucide-react";
+import { Bell, LogOut, Mic, Plus, RefreshCw, Search, WifiOff, X } from "lucide-react";
 import { NavTab } from "../types";
 
 interface TopBarProps {
@@ -15,6 +15,8 @@ interface TopBarProps {
   isSyncing: boolean;
   onSyncNow: () => void;
   notificationsEnabled: boolean;
+  userName?: string;
+  onLogout?: () => void;
 }
 
 export function TopBar({
@@ -31,6 +33,8 @@ export function TopBar({
   isSyncing,
   onSyncNow,
   notificationsEnabled,
+  userName,
+  onLogout,
 }: TopBarProps) {
   const navItems: { id: NavTab; label: string; badge?: number }[] = [
     { id: "today", label: "Today", badge: dueCount > 0 ? dueCount : undefined },
@@ -141,6 +145,19 @@ export function TopBar({
               <Plus className="h-4 w-4 shrink-0" />
               <span>Add Lead</span>
             </button>
+
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                title={userName ? `Logged in as ${userName} — Logout` : "Logout"}
+                aria-label="Logout"
+                className="inline-flex h-9 w-9 sm:h-10 sm:w-auto items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white sm:px-2.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-red-600 cursor-pointer"
+              >
+                <LogOut className="h-4 w-4 shrink-0" />
+                <span className="hidden xl:inline">{userName ? userName.split(" ")[0] : "Logout"}</span>
+              </button>
+            )}
           </div>
         </div>
 

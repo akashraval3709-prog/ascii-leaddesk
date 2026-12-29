@@ -22,6 +22,7 @@ public final class CallStore {
     private static final String KEY_CLIENTS = "client_phones_map";
     private static final String KEY_FOLDER = "recording_folder";
     private static final String KEY_BACKEND = "backend_base_url";
+    private static final String KEY_AUTH_TOKEN = "auth_jwt_token";
     private static final String KEY_CONTACTS_IMPORTED = "contacts_auto_imported";
     private static final String KEY_LAST_CALL_TS = "last_processed_call_ts";
     private static final String KEY_LAST_STATE = "last_phone_state";
@@ -55,6 +56,15 @@ public final class CallStore {
     public static void setBackendUrl(Context ctx, String url) {
         if (url == null || url.trim().isEmpty()) return;
         prefs(ctx).edit().putString(KEY_BACKEND, url.trim().replaceAll("/+$", "")).apply();
+    }
+
+    public static String getAuthToken(Context ctx) {
+        String val = prefs(ctx).getString(KEY_AUTH_TOKEN, "");
+        return val == null ? "" : val.trim();
+    }
+
+    public static void setAuthToken(Context ctx, String token) {
+        prefs(ctx).edit().putString(KEY_AUTH_TOKEN, token == null ? "" : token.trim()).apply();
     }
 
     public static boolean isContactsAutoImported(Context ctx) {
